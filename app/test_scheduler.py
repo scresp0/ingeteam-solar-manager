@@ -196,7 +196,7 @@ def test_reprogramacion(tmp):
 
 
 def test_recheck_dias_valle(tmp):
-    print("=== Re-evaluación solo en días valle (v2.0) ===")
+    print("=== Re-evaluación solo en días valle (v2.00) ===")
     from datetime import date, datetime as real_dt
     from unittest.mock import patch
     cfg = carga(tmp, YAML_BASE.replace(

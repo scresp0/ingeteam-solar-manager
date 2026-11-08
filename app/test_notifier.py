@@ -262,7 +262,7 @@ def test_html_completo():
           "SOC esperado al alba" in html and f"{alba}%<span" in html, alba)
     check("la fila del alba va justo tras el consumo nocturno",
           html.index("Consumo nocturno") < html.index("SOC esperado al alba") < html.index("Risk factor"))
-    # La solar efectiva es la del día del tramo (v2.0), no necesariamente «mañana».
+    # La solar efectiva es la del día del tramo (v2.00), no necesariamente «mañana».
     check("fila de solar efectiva con su tramo", "Solar efectiva (noche vie 21/08)" in html)
     check("ya no dice «mañana» en la solar efectiva", "Solar efectiva mañana" not in html)
     check("fila con la previsión del día siguiente al tramo",
