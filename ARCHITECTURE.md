@@ -22,9 +22,10 @@ razón. El fichero de addendum queda obsoleto y debe retirarse.
 
 Sistema automatizado de gestión de carga de una batería fotovoltaica doméstica
 conectada a un inversor **Ingeteam INGECON SUN STORAGE 1PLAY TL-M**. Cada noche
-decide si cargar la batería desde la red durante el tramo de tarifa valle
-(00:00–08:00) en función de la previsión solar del día siguiente y del SOC actual,
-y programa el inversor en consecuencia.
+decide qué hacer con la batería en el siguiente tramo de tarifa valle (00:00–08:00
+de un laborable, o el día entero si es fin de semana o festivo) — usarla, bloquear
+su descarga o cargarla de red — en función del SOC actual y de la previsión solar
+de varios días, y programa el inversor en consecuencia.
 
 **Objetivos, por orden de prioridad declarado:**
 
@@ -35,9 +36,9 @@ y programa el inversor en consecuencia.
 
 | Objetivo | Traducción en el código |
 |---|---|
-| Minimizar red | `decide_charge` solo carga de red el **déficit** calculado (`target_soc = min_soc + needed_for_day`), no hasta el 100 %. Lo que se espera cubrir con sol no se compra. |
-| Minimizar red | Si mañana es día valle (fin de semana o festivo), **nunca** se carga de red: no hay ahorro tarifario que justificarlo (`valley_day_skip`). |
-| Minimizar red | `decide_discharge` bloquea la descarga en días valle cuando el día siguiente (laborable) tendría déficit: preserva batería barata para cuando la red es cara. |
+| Minimizar red | `decide` solo carga de red lo que piden las **horas caras del día siguiente** (`objetivo = mínimo + margen + consumo diurno − sol`), no hasta el 100 % ni para días más lejanos: la noche siguiente vuelve a haber ventana de carga a precio valle. |
+| Minimizar red | Un día valle (fin de semana o festivo) **nunca** carga de red: la noche siguiente también es valle y tiene ventana de carga. |
+| Minimizar red y ciclos | En cada tramo valle, `decide` compara usar la batería o bloquearla simulando ambos escenarios en un horizonte de 4 días: usarla compensa si el sol la va a reponer; si habría que reponerla de red (con pérdidas), se bloquea y la casa tira de red en el valle (v2.0). |
 | Minimizar red | Calibración dinámica (`solar_bias_factor`, `risk_factor`, consumo nocturno y diario) para que el déficit estimado se acerque al real y no se compre de más ni de menos. |
 | Minimizar ciclos | El objetivo de carga se expresa como **SOC objetivo** que el inversor mantiene durante el valle, no como una carga completa; y `to_charge_kwh = target_kwh − energy_stored` es 0 cuando ya hay energía suficiente. |
 | (Objetivo no declarado, presente en el código) Minimizar calor | El controlador de corriente (sección 5) baja los amperios al **mínimo que llega a tiempo**, porque para una misma energía el calor es ∝ corriente. Este objetivo no está en la lista de dos, pero es el que rige un módulo entero. |
@@ -60,7 +61,7 @@ un `None` que fuerce la ruta segura, nunca un valor por defecto plausible. Ver
 | `config.py` | Modelos Pydantic de toda la configuración, carga de `config.yaml`, aplicación de overrides por variables de entorno y validadores cruzados. Incluye la detección de claves renombradas (`find_deprecated_config_keys`) y la recarga en caliente (`reload_config`/`apply_in_place`, §6.11). |
 | `main.py` | Orquestación. Contiene `run` (ciclo nocturno), `run_recheck` (re-evaluación), `backfill_solar_history`, `run_charge_current_controller` (control de corriente) y `main()` (arranque del proceso). |
 | `scheduler.py` | APScheduler `BlockingScheduler`: registra los jobs (ciclo nocturno, re-evaluaciones, backfill 00:30, control de corriente por intervalo, backup SCP) y maneja SIGTERM/SIGINT. `reschedule()` vuelve a registrarlos cuando la configuración se recarga en caliente. |
-| `decision.py` | Algoritmo puro, sin E/S: `decide_charge`, `decide_discharge`, `is_valley_day`, `reference_date` y los formateadores de log (`*_oneliner`, `*_summary`). |
+| `decision.py` | Algoritmo puro, sin E/S: `decide` (v2.0), `operating_day`, `is_valley_day`, `reference_date`, `DaySolar` y los formateadores de log (`*_oneliner`, `decision_summary`). |
 | `solcast.py` | Cliente HTTP de la API de Solcast + caché JSON en disco. Agrega intervalos de 30 min a kWh/día (p10/p50/p90) y expone los intervalos de día 1 y de hoy. Si la API falla sirve la caché caducada mientras cubra el día 1 (v1.100, ver `cache_ttl_hours` en §6.1). |
 | `inverter.py` | Lectura MODBUS TCP del estado del inversor (SOC, SOH, tensión, potencia, temperatura, estados, SOC mínimo, corriente máxima de carga). Serializado con un lock global. |
 | `automation.py` | Playwright/Chromium contra la web Vue.js del inversor: escribe 6.3.1 (carga), 6.3.2 (descarga) y 1.2 (corriente máxima); lee 6.3.1/6.3.2 y la versión de firmware. Perfiles de etiquetas por firmware. Serializado con un lock global. |
@@ -98,9 +99,9 @@ inversor; dos solo a la base de datos.
 
 | # | Decisión | Job | Escribe en el inversor | Escribe en InfluxDB |
 |---|---|---|---|---|
-| 3.1 | Cargar de red esta noche y hasta qué SOC | `run` (23:55) | 6.3.1 | `ciclo_carga`, `stats_diarias`, `solar_media_hora` |
-| 3.2 | Bloquear la descarga mañana | `run` (23:55) | 6.3.2 | (lo anterior) |
-| 3.3 | Re-evaluar ambas con el SOC del momento | `run_recheck` (19:00, 03:00) | 6.3.1 / 6.3.2 solo si difiere | **nada** |
+| 3.1 | Tramo valle siguiente: usar la batería, bloquearla o cargar de red | `run` (23:55) | 6.3.1 / 6.3.2 | `ciclo_carga`, `stats_diarias`, `solar_media_hora` |
+| 3.2 | (cómo se escribe en el inversor) | — | 6.3.1 / 6.3.2 | — |
+| 3.3 | Re-evaluar con el SOC del momento | `run_recheck` (`schedule_recheck_at`; `schedule_recheck_valley_at` solo en días valle) | 6.3.1 / 6.3.2 solo si difiere | **nada** |
 | 3.4 | Corriente máxima de carga | `run_charge_current_controller` (cada `interval_min`) | 1.2 solo si difiere | `corriente_carga` (solo si cambia) |
 | 3.5 | Qué días históricos rellenar | `backfill_solar_history` (arranque + 00:30) | nada | `stats_diarias`, `solar_media_hora` |
 
@@ -111,11 +112,14 @@ Todas las horas son locales (`system.timezone`, por defecto `Europe/Madrid`).
 Las decisiones 3.1, 3.2 y 3.3 comparten la misma recolección de entradas, en este
 orden:
 
-1. **Previsión Solcast** (`get_two_day_forecast`, `get_day1_intervals`).
-   Si `system.dry_run` está activo **no se llama a la API**: se usa una previsión
-   ficticia fija `día1 = 10/20/30 kWh`, `día2 = 8/18/28 kWh`.
-   Si la llamada real falla (`SolcastError`) se cae a `0/0/0 kWh` — un fallback
-   deliberadamente pesimista que tiende a cargar.
+1. **Previsión Solcast** por franjas de 30 min (`get_solar_days`, v2.0) de
+   `charging.horizon_days` días desde el día del tramo valle que se decide
+   (`decision.operating_day`), más `get_day1_intervals` para persistir el forecast.
+   Corta en el primer día que la caché no cubre hasta las 24:00 (WARNING): por eso
+   `solcast.forecast_hours` debe ser ≥ 24·(horizon_days + 1).
+   Si `system.dry_run` está activo **no se llama a la API**: previsión ficticia de
+   10/20/30 kWh cada día. Si la llamada real falla (`SolcastError`) se cae a 0 kWh y
+   **un solo día** de horizonte — pesimista, tiende a cargar para el día siguiente.
 2. **Estado del inversor por MODBUS** (`read_inverter_state`). Si falla, se usa
    `SOC = 50 %` como fallback y se registra un `ERROR`.
 3. **`min_soc`**: el leído del inversor (holding 40126) si es > 0; si no, el de
@@ -134,109 +138,105 @@ Con eso se construye un `DecisionInput` que alimenta a las dos funciones puras d
 
 ---
 
-### 3.1 Decisión de carga desde red — `decide_charge`
+### 3.1 Decisión del tramo valle — `decide` (v2.0)
 
 **Cuándo:** en `run` (`tariff.schedule_at`, 23:55) y en cada `run_recheck`.
 
-**Entradas:** `forecast_day1` (p10/p50/p90), `soc_actual_pct`, `battery_capacity_kwh`,
-`min_soc_pct`, `max_soc_pct`, `daily_consumption_kwh`, `night_consumption_kwh`,
-`safety_margin_kwh`, `risk_factor`, `solar_bias_factor`, `weekend_days`, `holidays`.
+Hasta v1.106 había dos decisiones (`decide_charge` y `decide_discharge`) que solo
+miraban «mañana» y «pasado mañana», y la de descarga solo actuaba si mañana era valle.
+Falló el 2026-11-08: a las 16:00 de un domingo «mañana» pasaba a ser el lunes
+(laborable) y liberó la batería sin mirar nada, cuando el lunes y el martes venían con
+poco sol. v2.0 decide por **tramos de tarifa**, con un horizonte de varios días.
 
-**Fecha de referencia.** `reference_date(night_cutoff_hour)`: si la hora local actual
-es `< night_cutoff_hour` (por defecto 8), se resta un día. Así, a las 23:55 del jueves
-y a las 03:00 del viernes, "mañana" (`día 1`) es el viernes en ambos casos.
+**Tramo que se decide (`operating_day`).** Se adelanta la hora 10 min (para que el
+ciclo de las 23:55 decida el día siguiente). Antes de las 08:00, o en un día valle, es
+ese mismo día; un laborable a partir de las 08:00, el siguiente. El tramo va desde
+ahora (o las 00:00) hasta las **08:00** si el día es laborable, o hasta las **24:00**
+si es valle.
 
-**Lógica exacta:**
+| Ejecución | Tramo |
+|---|---|
+| viernes 23:55 | sábado 00:00–24:00 |
+| domingo 16:00 | domingo 16:00–24:00 |
+| domingo 23:55 | lunes 00:00–08:00 |
+| lunes 02:30 | lunes 02:30–08:00 |
+| lunes 16:00 (manual) | martes 00:00–08:00 |
+
+**Modelo.** Línea de tiempo en franjas de 30 min hasta el final del horizonte
+(`len(solar_days)`, normalmente `charging.horizon_days` = 4). En cada franja:
+- solar efectiva = `(p10·rf_k + p50·(1−rf_k)) · solar_bias_factor`, con
+  `rf_k = min(1, risk_factor + k · risk_factor_step_per_day)` para el día k (0 = el del
+  tramo): la previsión se hace más pesimista con la distancia;
+- consumo de la casa plano: `night_consumption / 8` por hora de 00 a 08 y
+  `(daily − night) / 16` de 08 a 24.
+
+**Lógica exacta** (`_plan`):
 
 ```
-energy_stored  = soc_actual_pct / 100 * battery_capacity_kwh
-energy_min     = min_soc_pct    / 100 * battery_capacity_kwh
-tomorrow       = reference_date(night_cutoff_hour) + 1 día
+need = mínimo                                      # día valle: no hay horas caras mañana
+si el día del tramo es laborable:
+    need = energía a las 08:00 para cubrir sus horas caras (08–24) sin bajar del
+           mínimo, recorriendo sus franjas hacia atrás, + safety_margin_kwh
 
-# Puerta 1 — día valle
-si is_valley_day(tomorrow):            # weekday ∈ weekend_days  OR  fecha ∈ holidays
-    → NO CARGAR  (valley_day_skip = True), fin.
+end_free  = energía al final del tramo usando la batería
+end_block = energía al final del tramo con la descarga bloqueada (solo gana excedente)
 
-solar_effective = (p10 · risk_factor + p50 · (1 − risk_factor)) · solar_bias_factor
-energy_at_dawn  = max(energy_min, energy_stored − night_consumption_kwh)
-energy_usable   = max(0, energy_at_dawn − energy_min)
-daytime_consumption = max(0, daily_consumption_kwh − night_consumption_kwh)
-needed_for_day  = max(0, daytime_consumption + safety_margin_kwh − solar_effective)
-deficit         = max(0, needed_for_day − energy_usable)
+coste(escenario) = red_en_el_tramo + (red_en_horas_caras_futuras − energía_final) / η
+    # simulación hasta el final del horizonte: tramos valle futuros bloqueados
+    # (la casa tira de red; igual en los dos escenarios, no se cuenta), horas caras
+    # cubiertas por la batería; lo que falte se repone de red con pérdidas
+    # (η = battery_roundtrip_efficiency) y la energía que sobre al final vale lo
+    # que costaría reponerla. El sol que no cabe en la batería llena se pierde.
 
-# Puerta 2 — sin déficit
-si deficit == 0:  → NO CARGAR, fin.
-
-# Objetivo
-target_kwh_raw = energy_min + needed_for_day
-target_soc_raw = target_kwh_raw / battery_capacity_kwh · 100
-target_soc     = clamp(target_soc_raw, min_soc_pct, max_soc_pct)
-clamped        = |target_soc − target_soc_raw| > 0.01
-target_kwh     = target_soc / 100 · battery_capacity_kwh
-to_charge_kwh  = max(0, target_kwh − energy_stored)
-→ CARGAR hasta target_soc
+si laborable y end_block < need y quedan horas de ventana de carga (antes de 08:00):
+    → CARGAR de red hasta need (6.3.1); la ventana ya impide descargar
+si end_free < need:            → BLOQUEAR (si no, faltaría batería en las horas caras)
+si coste(bloqueada) < coste(libre): → BLOQUEAR
+si no:                         → LIBRE
 ```
 
-**Notas de diseño recogidas de los comentarios del código:**
+**Por qué la carga solo mira el día siguiente y el bloqueo todo el horizonte.** Cada
+noche laborable hay ventana de carga a precio valle, así que lo que falte el miércoles
+se carga el martes por la noche: cargar el domingo para el miércoles no evita ninguna
+hora cara. Lo que sí depende de los días siguientes es si conviene *usar* la batería en
+un tramo valle: la energía que se gaste ahora la repone el sol (gratis, y si no cabría
+se perdería con la batería llena) o la red (con pérdidas). Un primer diseño con una
+«reserva» que cubría todas las horas caras del horizonte salía siempre al 100 % en
+invierno y cargaba de red cada noche: descartado antes de desplegar.
 
-- Se resta `night_consumption` a `daily_consumption` porque el consumo nocturno ya
-  está descontado de la batería vía `energy_at_dawn`; contarlo también dentro de
-  `daily` lo contaría dos veces (corregido en v1.41 según el comentario).
-- `energy_at_dawn_kwh` del resultado: **cuando se carga, se devuelve `target_kwh`**
-  (la energía real que habrá al amanecer tras cargar), no el valor hipotético sin
-  carga. Los dos campos se llaman igual pero significan cosas distintas según la
-  rama — hay que leerlo con `charge_needed` delante.
-- `to_charge_kwh` es 0 si `target_kwh ≤ energy_stored`. Eso **no significa que no
-  entre energía de red**: el inversor mantiene el SOC en el objetivo durante el
-  valle en vez de dejarlo caer, así que el consumo nocturno se cubre desde la red.
-  Para medir el impacto real hay que mirar `target_soc_pct`.
+**Todo o nada.** El inversor no permite «usar la batería hasta cierto SOC y guardar el
+resto» (probado el 2026-11-08, ver §7.3): bloquear es bloquear el tramo entero. El
+criterio de costes elige entre los dos extremos.
 
-**Qué escribe en el inversor:** sección **6.3.1** vía Playwright (`set_charge_schedule`),
-y solo si `_needs_update` lo considera necesario (ver 3.6):
+**Números del caso que lo motivó** (SOC 89 % el sábado a las 23:55; domingo 6,7 /
+lunes 4,8 / martes 2,0 kWh de p50): bloquear el domingo ahorra ~0,6 kWh de red; el
+domingo a las 16:00 sigue bloqueando; el domingo a las 23:55 bloquea la noche del lunes
+sin cargar. Un fin de semana soleado de verano deja la batería libre (usarla ahorra
+~5,7 kWh: el sol la vuelve a llenar). Ver `app/test_decision.py`.
+
+**Campos de salida** (se conservan los nombres de v1.x por InfluxDB, el email y la web):
+`ChargeDecision.energy_at_dawn_kwh` es la energía prevista al final del tramo con la
+acción elegida (al alba en un laborable, a medianoche en un día valle);
+`valley_day_skip` indica que el día del tramo es valle; `deficit_kwh` es lo que falta
+para `need` ni bloqueando. `DischargeDecision` añade `reserve_kwh` (= `need`),
+`energy_end_free_kwh` y `grid_saving_kwh` (red que ahorra bloquear; negativo = cuesta).
+
+### 3.2 Escritura en el inversor
+
+**6.3.1 (carga desde red)** vía `set_charge_schedule`, solo si `_needs_update` lo
+considera necesario (ver 3.6):
 
 - `charge_needed = False` → Programación 1 y 2 = `Desactivado`.
 - `charge_needed = True` → Prog 1 = *Entre semana (L-V)* y Prog 2 = *Fin de semana (S-D)*,
-  ambas con `SOC Grid = round(target_soc_pct)` y franja **00:01 → 07:59**
-  (`VALLEY_HOUR_ON=0, VALLEY_MIN_ON=1, VALLEY_HOUR_OFF=7, VALLEY_MIN_OFF=59`).
+  ambas con `SOC Grid = round(target_soc_pct)` y franja **00:01 → 07:59**.
 
----
+> ⚠️ **Durante la franja de 6.3.1 la batería no descarga nunca**, aunque esté por encima
+> del SOC objetivo (probado el 2026-11-08 con SOC 98 % y objetivo 96 %: la batería pasó
+> a 0 W y la casa a red al empezar la franja). Si está por debajo, carga hasta el
+> objetivo. Por eso cargar implica retener la batería todo el valle, y `decide` no
+> marca además el bloqueo de 6.3.2.
 
-### 3.2 Decisión de bloqueo de descarga — `decide_discharge`
-
-**Cuándo:** junto a `decide_charge`, en `run` y en `run_recheck`.
-
-**Puerta de entrada:** si mañana (día 1) **no** es día valle → `discharge_blocked = False`
-("mañana es día laborable — descarga libre"). El bloqueo solo se plantea en fines de
-semana y festivos, cuando la tarifa es valle 24 h y no hay incentivo horario para
-descargar.
-
-**Lógica exacta — dos pasadas:**
-
-```
-solar_day1  = (p10₁·rf + p50₁·(1−rf)) · bias
-solar_day2  = (p10₂·rf + p50₂·(1−rf)) · bias
-needed_day2 = max(0, daily_consumption + safety_margin − solar_day2)
-
-# Pasada 1 — CRITERIO (escenario sin bloqueo, conservador)
-energy_end_no_block    = max(energy_min, energy_stored + solar_day1 − daily_consumption)
-energy_usable_no_block = max(0, energy_end_no_block − energy_min)
-deficit_no_block       = max(0, needed_day2 − energy_usable_no_block)
-
-si deficit_no_block == 0:  → NO BLOQUEAR, fin.
-
-# Pasada 2 — VALORES REPORTADOS (escenario con bloqueo)
-energy_end_day1    = max(energy_min, energy_stored + solar_day1 − (daily_consumption − night_consumption))
-energy_usable_day2 = max(0, energy_end_day1 − energy_min)
-deficit_day2       = max(0, needed_day2 − energy_usable_day2)
-→ BLOQUEAR
-```
-
-La segunda pasada existe porque, con la descarga bloqueada, el consumo nocturno pasa
-a la red y la batería retiene `night_consumption_kwh` extra: el `deficit_day2_kwh`
-reportado refleja el déficit **después** del bloqueo. El texto de `reason`, en cambio,
-muestra siempre `deficit_no_block`, para explicar por qué se decidió bloquear.
-
-**Qué escribe en el inversor:** sección **6.3.2** vía `set_discharge_schedule`.
+**6.3.2 (descarga)** vía `set_discharge_schedule`.
 
 Semántica del inversor (documentada en el código como verificada con el usuario el
 2026-06-14): la franja `Hora On → Hora Off` es el periodo en que la descarga está
@@ -270,13 +270,20 @@ canónicas, lo que fuerza una reescritura correctiva.
 
 ### 3.3 Re-evaluación de la decisión — `run_recheck`
 
-**Cuándo:** un job por cada hora de `tariff.schedule_recheck_at` (ejemplo del
-`config.example.yaml`: `"19:00, 03:00"`). El validador de `TariffConfig` acepta un
-string con comas, una lista YAML o una sola hora; vacío/`null` desactiva la
-re-evaluación; un formato inválido **aborta el arranque** en vez de desactivarse en
-silencio.
+**Cuándo:** un job por cada hora de `tariff.schedule_recheck_at` (producción: `"02:30"`)
+y otro por cada hora de `tariff.schedule_recheck_valley_at` (producción: `"16:00"`),
+que **solo se ejecuta si hoy es día valle** (v2.0; el job corre a diario y comprueba
+el día, así que un festivo añadido en caliente cuenta sin reprogramar). El validador de
+`TariffConfig` acepta un string con comas, una lista YAML o una sola hora; vacío/`null`
+desactiva; un formato inválido **aborta el arranque** en vez de desactivarse en silencio.
 
-**Qué hace:** repite `_collect_decision_inputs` + `decide_charge` + `decide_discharge`
+**Por qué la de las 16:00 solo en días valle.** En un día valle la decisión del tramo
+se está aplicando: a las 16:00 se revisa con la previsión actualizada de los días
+siguientes y el SOC real tras el sol del día. En un laborable a las 16:00 no hay tramo
+valle en curso: decidiría la noche siguiente sin poder descontar el consumo de la
+tarde, peor que el ciclo de las 23:55.
+
+**Qué hace:** repite `_collect_decision_inputs` + `decide`
 con el SOC del momento (que ya incorpora consumo y producción reales), lee el estado
 real del inversor y **solo reconfigura si difiere**. Si no hay cambios y no es
 `dry_run`, llama a `notifier.discard()` y sale sin enviar email.
@@ -287,17 +294,19 @@ día tendría timestamp en madrugada UTC, y el JOIN con `stats_diarias`
 (`forecast_date = ciclo_UTC.date() + 1`) apuntaría al día equivocado, envenenando el
 risk factor y el bias dinámicos.
 
-**Caveats que el propio código documenta:**
+**Caveats:**
 
-1. **Decisión optimista por la tarde.** `energy_at_dawn = energía_actual − night_consumption`,
-   y `night_consumption` solo cubre 00:00–07:59. A las 19:00 el consumo de la
-   tarde-noche no se descuenta en ninguna parte, así que el SOC de partida es
-   demasiado alto y la decisión tiende a "no cargar". El ciclo de las 23:55 es el
-   canónico y corrige.
-2. **El bloqueo de descarga se adelanta.** Con `discharge_blocked=True`, la Prog 2
-   (fin de semana) permite descargar solo 00:00–00:01, es decir bloquea ya. A las
-   23:55 eso afecta a 5 minutos; a las 19:00 de un sábado, la casa tira de red desde
-   las 19 h hasta medianoche.
+1. **Decisión optimista en una tarde laborable.** Si se ejecuta un laborable después
+   de las 08:00 (re-evaluación de `schedule_recheck_at` por la tarde o ciclo manual),
+   el tramo es la noche siguiente y el consumo de la tarde-noche no se descuenta: el
+   SOC de partida es demasiado alto. El ciclo de las 23:55 es el canónico y corrige.
+2. **El bloqueo de 6.3.2 aplica en cuanto se escribe.** La Prog 2 (fin de semana)
+   permite descargar solo 00:00–00:01: escrito un sábado o domingo, bloquea ya. Es lo
+   que se busca en la re-evaluación de días valle; en un ciclo manual un sábado por la
+   tarde, también (el tramo es el resto del sábado).
+3. **Festivo entre semana.** El inversor lo trata como laborable: el bloqueo de 6.3.2
+   (Prog 1 L-V permite 08:00–23:59) solo retiene la batería de 00:00 a 08:00 de ese
+   día, aunque `decide` haya evaluado el día entero.
 
 ---
 
@@ -414,7 +423,7 @@ UTC quedaría emparejado con el día equivocado — de ahí que `run_recheck` no
 
 **Dónde se aplica cada uno:**
 
-- Consumo nocturno y diario → `DecisionInput` (`decide_charge` y `decide_discharge`).
+- Consumo nocturno y diario → `DecisionInput` (`decide`).
 - Risk factor → ponderación p10/p50 en `_solar_effective`.
 - Bias solar → multiplicador dentro de `_solar_effective`, **y también** en el
   controlador de corriente (`_solar_surplus_window`) y en los totales que muestra la
@@ -814,7 +823,7 @@ difiere).
 | `api_key` | str, **requerido** | — | Clave de la API. Se envía como **parámetro de URL** (`?api_key=`), no como Bearer. Override: `SOLCAST_API_KEY`. |
 | `resource_id` | str, **requerido** | — | ID del emplazamiento. Override: `SOLCAST_RESOURCE_ID`. |
 | `base_url` | str | `https://api.solcast.com.au` | Base de la API. |
-| `forecast_hours` | int | 48 | Horizonte pedido a la API (`?hours=`). |
+| `forecast_hours` | int | 120 | Horizonte pedido a la API (`?hours=`). Debe cubrir `charging.horizon_days` + 1 días (v2.0); si no, la decisión trabaja con menos días y avisa con WARNING. |
 | `cache_ttl_hours` | int | 4 | Validez de la caché local `/app/logs/solcast_cache.json`. Superado el TTL se vuelve a llamar a la API. **Si la API falla** (v1.100) se sirve la caché caducada con un WARNING, siempre que tenga como mucho `forecast_hours − 24` h (24 h con el horizonte de 48 h: lo justo para que siga cubriendo el día 1 entero); más vieja, o sin caché, el llamante recibe `SolcastError` y cae a la previsión de 0 kWh como antes. Tras un fallo no se reintenta en 15 min mientras haya caché caducada que servir, para que el controlador de corriente no martillee la API (p. ej. con la cuota agotada). |
 
 ### 6.2 `inverter`
@@ -844,7 +853,7 @@ difiere).
 | `risk_factor` | float `[0,1]` | 0.7 | Peso de p10 frente a p50 en `solar_effective`. 1 = totalmente pesimista. Fallback del dinámico. Override: `RISK_FACTOR`. |
 | `min_soc_pct` | float `[0,100]` | 15.0 | SOC mínimo. **Solo fallback**: si el inversor devuelve un valor > 0 en el holding 40126, gana el del inversor. Override: `MIN_SOC_PCT`. |
 | `max_soc_pct` | float `[0,100]`, **> `min_soc_pct`** | 95.0 | Tope de carga. Override: `MAX_SOC_PCT`. |
-| `safety_margin_kwh` | float `≥ 0` | 1.0 | Colchón añadido al consumo diurno antes de restar la solar. Override: `SAFETY_MARGIN_KWH`. |
+| `safety_margin_kwh` | float `≥ 0` | 1.0 | Colchón que se suma una vez al objetivo de carga (horas caras del día siguiente). Override: `SAFETY_MARGIN_KWH`. |
 | `night_consumption_kwh` | float `≥ 0` | 3.5 | Consumo 00:00–07:59. Fallback del dinámico. Override: `NIGHT_CONSUMPTION_KWH`. |
 | `night_consumption_window_days` | int `≥ 7` | 30 | Ventana promediada. |
 | `night_consumption_min_days_in_window` | int `≥ 1` | 14 | Días con dato exigidos dentro de la ventana. Alias aceptado: `night_consumption_min_days`. |
@@ -855,6 +864,9 @@ difiere).
 | `solar_bias_min_days_in_window` | int `≥ 1` | 14 | Mínimo de pares. Alias: `solar_bias_min_days`. |
 | `daily_consumption_window_days` | int `≥ 7` | 30 | Ventana del consumo diario dinámico. |
 | `daily_consumption_min_days_in_window` | int `≥ 1` | 14 | Mínimo de días. Sin alias antiguo. |
+| `horizon_days` | int `[1,7]` | 4 | v2.0 — días que mira `decide`, el del tramo incluido. |
+| `risk_factor_step_per_day` | float `[0,1]` | 0.15 | v2.0 — se suma al risk factor por cada día de distancia (tope 1 = p10 puro). |
+| `battery_roundtrip_efficiency` | float `(0.5,1]` | 0.9 | v2.0 — rendimiento red → batería → casa. Lo que haya que reponer de red cuesta ÷ esto; inclina hacia bloquear cuando el sol no repondrá lo usado. Pendiente de medir con `battery_charge_kwh`/`battery_discharge_kwh` de `solar_media_hora`. |
 
 **Validador cruzado `windows_must_cover_min_days`:** para los cuatro pares,
 `window_days ≥ min_days_in_window`. Con la ventana más corta que el mínimo, el contador
@@ -872,10 +884,11 @@ obsoleto. Migración por CLI: `make migrate-config`.
 |---|---|---|---|
 | `schedule_at` | `"HH:MM"` | `"23:30"` (plantilla: `23:55`) | Hora del ciclo nocturno canónico. Formato inválido no aborta el arranque (v1.82): se registra `ERROR` + email de aviso (mismo mecanismo que el email del ciclo) y el job simplemente no se programa; el resto del scheduler (recheck/backfill/corriente/backup) sigue operativo. |
 | `schedule_recheck_at` | `"HH:MM"`, lista o CSV | `[]` (plantilla: `"19:00, 03:00"`) | Horas de re-evaluación. Se normaliza a lista ordenada sin duplicados. Formato inválido → **el arranque falla**. |
+| `schedule_recheck_valley_at` | `"HH:MM"`, lista o CSV | `[]` (plantilla y producción: `"16:00"`) | v2.0 — como la anterior, pero solo se ejecuta si hoy es día valle. |
 | `weekend_days` | lista de int `0..6` | `[5, 6]` | 0 = lunes. Días con tarifa valle 24 h. |
 | `holidays` | lista `"YYYY-MM-DD"` | `[]` | Festivos: valle 24 h. Las fechas parseadas por YAML como `date` se convierten a string. |
 | `periods.valley/flat/peak` | dict de intervalos `{start, end}` | — (requerido) | Definición de tramos tarifarios. **El algoritmo no los lee**: el valle está codificado como 00:00–08:00 en las constantes de `automation.py` y `main.py`. Son documentación viva más `TariffConfig.get_valley_intervals`, que ningún módulo llama. |
-| `night_cutoff_hour` | int `[0,12]` | 8 | Antes de esta hora, la ejecución cuenta como "la noche anterior". Debe ser ≤ hora de fin del valle. |
+| `night_cutoff_hour` | int `[0,12]` | 8 | Antes de esta hora, la ejecución cuenta como "la noche anterior". Desde v2.0 solo lo usa `get_day1_intervals` (forecast que se persiste); `decide` usa `operating_day`. |
 
 ### 6.6 `charge_current`
 
@@ -1325,6 +1338,7 @@ risk factor usa `solar_kwh`, que es un campo original y acumula datos antes.
 |---|---|---|---|
 | `charge_schedule` | Cron a `tariff.schedule_at` | 300 s | Ciclo nocturno completo. |
 | `charge_recheck_N` | Cron, uno por cada `schedule_recheck_at` | 300 s | Solo si la lista no está vacía. |
+| `charge_recheck_valley_N` | Cron, uno por cada `schedule_recheck_valley_at` | 300 s | v2.0 — corre a diario y sale sin hacer nada si hoy no es día valle. |
 | `solar_backfill` | Cron 00:30 | 3600 s | Fijo en el código, no configurable. |
 | `charge_current` | Interval `interval_min` | 120 s | `max_instances=1`, `coalesce=True`, y **`next_run_time` ≈ 20 s tras el arranque**, porque `IntervalTrigger` no dispara al inicio: sin eso, un `make restart` dejaría el inversor con el tope anterior hasta `interval_min` minutos. |
 | `external_backup` | Cron a `backup.schedule_at` | 3600 s | Solo si `backup.enabled`. |
@@ -1650,17 +1664,17 @@ necesita InfluxDB) y devuelve código de salida agregado. No hay CI.
 | Test | Casos | Cubre |
 |---|---|---|
 | `test_config` | 64 | Carga, precedencia entorno > YAML > default, alias de claves renombradas, tarifas y festivos, `get_modbus_host`, todos los validadores cruzados |
-| `test_decision` | 45 | `decide_charge`, `decide_discharge`, `reference_date`, `is_valley_day`, resúmenes |
+| `test_decision` | 55 | `decide` (v2.0): tramo según la hora, fin de semana con lunes/martes malos, verano, carga para el día siguiente, rendimiento, pesimismo creciente, horizonte corto; `reference_date`, `is_valley_day`, one-liners |
 | `test_charge_current` | 59 | `_compute_target_charge_current` (con y sin ventana), `_min_current_for_surplus`, perfil histórico, guards de v1.79, puerta de ventana activa (v1.106) |
 | `test_logger_reader` | 65 | `house_power_w`, `_calculate_stats`, caché de consumo, datalogger SDO, agrupación por hora de registro con huecos y minutos repetidos (v1.102) |
 | `test_charge_current_scenarios` | 22 | Informe narrado: excedente franja a franja, puerta de temperatura, fallback lineal, valle y BALANCE |
 | `test_config_web` | 15 | Modelo ↔ `_EDITABLE_FIELDS` ↔ `CONFIG_SCHEMA`, casteos |
 | `test_storage` | 59 | Los cuatro dinámicos, el JOIN `ciclo_carga`↔`stats_diarias`, el perfil de consumo por franja y los puntos que se escriben |
 | `test_notifier` | 83 | El email: parseo de las líneas de decisión y de configuración (incluido el «→ alba N%» del one-liner `[CARGA]`, que alimenta la fila «SOC esperado al alba», v1.104), tarjetas (con sus datos como «Etiqueta: valor», v1.105), tabla ANTES/DESPUÉS, HTML y texto plano |
-| `test_scheduler` | 25 | `_parse_hhmm`, qué jobs registra `_register_jobs` para cada config, el fail-safe del `schedule_at` inválido y la reprogramación en caliente |
+| `test_scheduler` | 32 | `_parse_hhmm`, qué jobs registra `_register_jobs` para cada config, el fail-safe del `schedule_at` inválido, la reprogramación en caliente y la re-evaluación solo en días valle (v2.0) |
 | `test_schedule_modbus` | 11 | `inverter.decode_schedule`: valores reales de AG, estados canónicos y no reconocidos, e independencia de los bits ajenos de 40101/40134 |
 | `test_backup_watch` | 22 | Vigilancia del backup: resumen al arrancar, resultado nuevo a INFO/ERROR, un único email por incidencia (los reintentos no repiten), aviso de backup parado y su repetición cada 24 h, recuperación, fallo previo al arranque, fichero corrupto (v1.101) |
-| `test_solcast` | 18 | `_fetch_forecasts` convierte todo fallo de `requests` (timeouts, no-JSON…) en `SolcastError`; `_get_raw`: caché vigente → API → caché caducada, límite de antigüedad y pausa de reintentos (v1.100) |
+| `test_solcast` | 23 | `_fetch_forecasts` convierte todo fallo de `requests` (timeouts, no-JSON…) en `SolcastError`; `_get_raw`: caché vigente → API → caché caducada, límite de antigüedad y pausa de reintentos (v1.100); `get_solar_days` agrupa por día y corta en el primero sin cubrir (v2.0) |
 
 **Cómo se prueban `storage` y `notifier` sin sus dependencias** (v1.86):
 
@@ -1742,10 +1756,10 @@ Las constantes que realmente se escriben (`automation.py:505-509`) son
 en el que la franja se interpretaba como "horas bloqueadas". El código es correcto según
 la semántica verificada; el texto que ve el usuario, no.
 
-### I-3 · Mismo texto obsoleto en `decision.discharge_summary`
+### I-3 · Mismo texto obsoleto en `decision.discharge_summary` — ✅ resuelto en v2.0
 
-`decision.py:338`: `"→ BLOQUEAR descarga mañana (6.3.2: 00:01–07:59)"`. Misma causa que
-I-2, en otro módulo. Aparece en el resumen de nivel DEBUG.
+`discharge_summary` desapareció con la reescritura de `decision.py`; el resumen nuevo
+(`decision_summary`) no describe las franjas de 6.3.2.
 
 ### I-4 · El estado JSON no es "solo diagnóstico": gobierna el modo VALLE
 

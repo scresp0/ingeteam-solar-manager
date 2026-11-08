@@ -1,5 +1,5 @@
 """
-test_decision.py — tests unitarios de decide_charge y decide_discharge.
+test_decision.py — tests unitarios de la decisión de carga/descarga (v2.0).
 
 Ejecutar con:
   docker compose run --rm solar-manager python -m app.test_decision
@@ -8,10 +8,9 @@ from datetime import date, datetime, timedelta
 from unittest.mock import patch
 
 from app.decision import (
-    SolarForecast, DecisionInput,
-    decide_charge, decide_discharge,
-    charge_summary, discharge_summary,
-    is_valley_day, reference_date,
+    DaySolar, DecisionInput, decide, decision_summary,
+    charge_oneliner, discharge_oneliner,
+    is_valley_day, operating_day, reference_date, _day_solar, _plan,
 )
 
 # ---------------------------------------------------------------------------
@@ -20,12 +19,15 @@ from app.decision import (
 
 WEEKEND_DAYS = [5, 6]
 HOLIDAYS = []
+CAP = 21.8
 
+# Valores de producción del 2026-11-08 (dinámicos del log de ese día).
 BASE = dict(
-    battery_capacity_kwh=22.55,
-    daily_consumption_kwh=16.0,
-    night_consumption_kwh=3.5,
-    risk_factor=0.7,
+    battery_capacity_kwh=CAP,
+    daily_consumption_kwh=10.724,
+    night_consumption_kwh=2.607,
+    risk_factor=0.315,
+    solar_bias_factor=0.888,
     min_soc_pct=30.0,
     max_soc_pct=100.0,
     safety_margin_kwh=1.0,
@@ -33,17 +35,21 @@ BASE = dict(
     holidays=HOLIDAYS,
 )
 
-FORECAST_SUNNY  = SolarForecast(p10=12.0, p50=18.0, p90=22.0)
-FORECAST_CLOUDY = SolarForecast(p10=1.0,  p50=3.0,  p90=5.0)
-FORECAST_MEDIUM = SolarForecast(p10=6.0,  p50=10.0, p90=14.0)
-FORECAST_ZERO   = SolarForecast(p10=0.0,  p50=0.0,  p90=0.0)
+SUNNY  = (25.0, 32.0, 36.0)   # verano
+GOOD   = (8.0, 12.0, 15.0)
+POOR   = (1.12, 1.96, 3.3)    # martes 10/11
+MEDIUM = (3.18, 4.84, 7.0)    # lunes 09/11
 
 
-def make_inp(soc, forecast_day1=None, forecast_day2=None, **kwargs):
+def make_inp(now, soc, days, **kwargs):
+    """`days`: totales (p10, p50, p90) de cada día del horizonte desde el del tramo."""
+    holidays = kwargs.get("holidays", HOLIDAYS)
+    d0 = operating_day(now, WEEKEND_DAYS, holidays)
+    solar = [DaySolar.from_totals(d0 + timedelta(days=k), *t) for k, t in enumerate(days)]
     return DecisionInput(
-        forecast_day1=forecast_day1 or FORECAST_MEDIUM,
-        forecast_day2=forecast_day2 or FORECAST_MEDIUM,
-        soc_actual_pct=soc,
+        forecast_day1=solar[0].totals(),
+        forecast_day2=solar[1].totals() if len(solar) > 1 else solar[0].totals(),
+        soc_actual_pct=soc, now=now, solar_days=solar,
         **{**BASE, **kwargs},
     )
 
@@ -55,6 +61,19 @@ def ok(msg):
 def fail(msg):
     print(f"  ✗  {msg}")
     raise AssertionError(msg)
+
+
+def check(desc, cond, extra=""):
+    if cond:
+        ok(desc)
+    else:
+        fail(f"{desc} {extra}")
+
+
+SAT_2355 = datetime(2026, 11, 7, 23, 55)    # sábado → decide el domingo 08/11
+SUN_1600 = datetime(2026, 11, 8, 16, 0)     # domingo, valle en curso
+SUN_2355 = datetime(2026, 11, 8, 23, 55)    # domingo → decide la noche del lunes 09/11
+MON_0230 = datetime(2026, 11, 9, 2, 30)     # lunes de madrugada, tramo en curso
 
 
 # ---------------------------------------------------------------------------
@@ -126,206 +145,172 @@ with mock_now(datetime(2026, 4, 17, 6, 0)):
     ok("06:00 con cutoff=6 → referencia = hoy")
 
 
-# ---------------------------------------------------------------------------
-# Tests de decide_charge — mañana laborable
-# ---------------------------------------------------------------------------
-
-print("\n=== decide_charge — mañana laborable ===")
-
-# _ref_date=domingo 12/04 → mañana=lunes 13/04 (laborable)
-REF_DOM = date(2026, 4, 12)
-
-inp = make_inp(97, forecast_day1=FORECAST_SUNNY)
-r = decide_charge(inp, _ref_date=REF_DOM)
-print(f"\n  Batería 97% + soleado: charge={r.charge_needed}")
-assert not r.charge_needed
-assert not r.valley_day_skip
-ok("batería llena + soleado → no cargar")
-
-inp = make_inp(20, forecast_day1=FORECAST_CLOUDY)
-r = decide_charge(inp, _ref_date=REF_DOM)
-print(f"  Batería 20% + nublado: charge={r.charge_needed}, target={r.target_soc_pct}%")
-assert r.charge_needed
-assert r.target_soc_pct > 20.0
-assert not r.valley_day_skip
-ok("batería baja + nublado → cargar")
-
-inp = make_inp(5, forecast_day1=FORECAST_ZERO, max_soc_pct=50.0)
-r = decide_charge(inp, _ref_date=REF_DOM)
-print(f"  Batería 5% + zero + max=50%: target={r.target_soc_pct}%, clamped={r.clamped}")
-assert r.charge_needed
-assert r.target_soc_pct == 50.0
-assert r.clamped
-ok("clamped al max_soc=50%")
-
-inp = make_inp(90, forecast_day1=FORECAST_SUNNY)
-r = decide_charge(inp, _ref_date=REF_DOM)
-print(f"  Batería 90% + soleado: charge={r.charge_needed}")
-assert not r.charge_needed
-ok("batería alta + soleado → no cargar")
-
-inp = make_inp(50, forecast_day1=FORECAST_MEDIUM)
-r = decide_charge(inp, _ref_date=REF_DOM)
-print(f"  Batería 50% + medio: charge={r.charge_needed}, deficit={r.deficit_kwh} kWh")
-assert r.charge_needed
-ok("batería 50% + medio → carga")
 
 
 # ---------------------------------------------------------------------------
-# Tests de solar_bias_factor — corrige el sesgo del forecast
+# operating_day: qué tramo valle se decide según la hora
 # ---------------------------------------------------------------------------
 
-print("\n=== solar_bias_factor ===")
-
-# Mismo caso (60% + soleado): con bias=1.0 no carga; con bias=0.5 sí.
-inp_neutral = make_inp(60, forecast_day1=FORECAST_SUNNY, solar_bias_factor=1.0)
-r_neutral   = decide_charge(inp_neutral, _ref_date=REF_DOM)
-inp_biased  = make_inp(60, forecast_day1=FORECAST_SUNNY, solar_bias_factor=0.5)
-r_biased    = decide_charge(inp_biased, _ref_date=REF_DOM)
-print(f"  bias=1.0: solar_eff={r_neutral.solar_effective_kwh} kWh, charge={r_neutral.charge_needed}")
-print(f"  bias=0.5: solar_eff={r_biased.solar_effective_kwh} kWh, charge={r_biased.charge_needed}")
-assert r_biased.solar_effective_kwh == round(r_neutral.solar_effective_kwh * 0.5, 2)
-ok("solar_bias_factor escala linealmente solar_effective")
-assert r_biased.charge_needed and not r_neutral.charge_needed
-ok("bias bajo → solar útil menor → carga (caso real cuando Solcast sobreestima)")
-
-
-# ---------------------------------------------------------------------------
-# Tests de decide_charge — mañana es día valle
-# ---------------------------------------------------------------------------
-
-print("\n=== decide_charge — mañana es día valle ===")
-
-# _ref_date=sábado 11/04 → mañana=domingo 12/04 (valle)
-REF_SAB = date(2026, 4, 11)
-
-inp = make_inp(5, forecast_day1=FORECAST_ZERO)
-r = decide_charge(inp, _ref_date=REF_SAB)
-print(f"\n  Batería 5% + nublado + domingo: charge={r.charge_needed}, skip={r.valley_day_skip}")
-assert not r.charge_needed
-assert r.valley_day_skip
-ok("no carga si mañana es domingo aunque haya déficit")
-
-inp = make_inp(5, forecast_day1=FORECAST_ZERO, holidays=["2026-04-12"])
-r = decide_charge(inp, _ref_date=REF_SAB)
-assert not r.charge_needed
-assert r.valley_day_skip
-ok("no carga si mañana es festivo")
+print("\n=== operating_day ===")
+cases = [
+    (datetime(2026, 11, 6, 23, 55), date(2026, 11, 7), "viernes 23:55 → sábado (valle)"),
+    (SAT_2355, date(2026, 11, 8), "sábado 23:55 → domingo"),
+    (SUN_1600, date(2026, 11, 8), "domingo 16:00 → el resto del domingo"),
+    (SUN_2355, date(2026, 11, 9), "domingo 23:55 → noche del lunes"),
+    (MON_0230, date(2026, 11, 9), "lunes 02:30 → tramo en curso"),
+    (datetime(2026, 11, 9, 16, 0), date(2026, 11, 10), "lunes 16:00 → noche del martes"),
+]
+for now, esperado, desc in cases:
+    check(desc, operating_day(now, WEEKEND_DAYS, []) == esperado, operating_day(now, WEEKEND_DAYS, []))
+check("martes festivo 16:00 → el resto del festivo",
+      operating_day(datetime(2026, 12, 8, 16, 0), WEEKEND_DAYS, ["2026-12-08"]) == date(2026, 12, 8))
 
 
 # ---------------------------------------------------------------------------
-# Tests de decide_charge — ejecución en madrugada (caso del bug original)
+# El caso que motivó v2.0: fin de semana antes de un lunes y un martes malos
 # ---------------------------------------------------------------------------
 
-print("\n=== decide_charge — ejecución en madrugada ===")
+print("\n=== fin de semana con lunes y martes de poco sol ===")
+inp = make_inp(SAT_2355, 89, [(3.93, 6.69, 9.0), MEDIUM, POOR, MEDIUM])
+c, d = decide(inp)
+check("sábado 23:55: bloquea el domingo", d.discharge_blocked, d)
+check("sábado 23:55: un día valle nunca carga de red", not c.charge_needed, c)
+check("sábado 23:55: bloquear ahorra red", d.grid_saving_kwh > 0, d.grid_saving_kwh)
 
-# ref=jueves → mañana=viernes (laborable) → debe cargar
-inp = make_inp(20, forecast_day1=FORECAST_CLOUDY)
-r = decide_charge(inp, _ref_date=date(2026, 4, 16))  # jueves
-print(f"\n  Ref=jueves (madrugada viernes) + batería baja: charge={r.charge_needed}, skip={r.valley_day_skip}")
-assert r.charge_needed
-assert not r.valley_day_skip
-ok("ref=jueves → mañana=viernes laborable → carga")
+inp = make_inp(SUN_1600, 100, [(0, 0, 0), MEDIUM, POOR, MEDIUM])
+c, d = decide(inp)
+check("domingo 16:00 (el error de v1.x): sigue bloqueada", d.discharge_blocked, d)
+check("domingo 16:00: el tramo empieza a las 16:00", _plan(inp).start_h == 16.0)
 
-# ref=viernes → mañana=sábado (valle) → no debe cargar
-inp = make_inp(5, forecast_day1=FORECAST_ZERO)
-r = decide_charge(inp, _ref_date=date(2026, 4, 17))  # viernes
-print(f"  Ref=viernes (madrugada sábado) + batería baja: charge={r.charge_needed}, skip={r.valley_day_skip}")
-assert not r.charge_needed
-assert r.valley_day_skip
-ok("ref=viernes → mañana=sábado valle → no carga")
-
-
-# ---------------------------------------------------------------------------
-# Tests de decide_discharge — mañana laborable
-# ---------------------------------------------------------------------------
-
-print("\n=== decide_discharge — mañana laborable ===")
-
-# ref=domingo → mañana=lunes (laborable)
-inp = make_inp(80)
-d = decide_discharge(inp, _ref_date=date(2026, 4, 12))
-print(f"\n  Mañana laborable: blocked={d.discharge_blocked}")
-assert not d.discharge_blocked
-ok("mañana laborable → descarga libre siempre")
+inp = make_inp(SUN_2355, 98, [MEDIUM, POOR, MEDIUM, MEDIUM])
+c, d = decide(inp)
+check("domingo 23:55, SOC 98%: no hace falta cargar", not c.charge_needed, c)
+check("domingo 23:55: la noche del lunes tira de red", d.discharge_blocked, d)
 
 
 # ---------------------------------------------------------------------------
-# Tests de decide_discharge — mañana es día valle
+# Sol de sobra: usar la batería en el valle no cuesta red
 # ---------------------------------------------------------------------------
 
-print("\n=== decide_discharge — mañana es día valle ===")
+print("\n=== verano ===")
+inp = make_inp(datetime(2026, 7, 4, 23, 55), 95, [SUNNY] * 4)
+c, d = decide(inp)
+check("fin de semana soleado: descarga libre", not d.discharge_blocked, d)
+check("usarla ahorra red (el sol la repone)", d.grid_saving_kwh < 0, d.grid_saving_kwh)
 
-# ref=sábado → mañana=domingo (valle)
-REF_SAB = date(2026, 4, 11)
-
-inp = make_inp(90, forecast_day1=FORECAST_SUNNY, forecast_day2=FORECAST_SUNNY)
-d = decide_discharge(inp, _ref_date=REF_SAB)
-print(f"\n  Batería 90% + soleado soleado: blocked={d.discharge_blocked}")
-assert not d.discharge_blocked
-ok("solar suficiente en 2 días → descarga libre")
-
-inp = make_inp(40, forecast_day1=FORECAST_SUNNY, forecast_day2=FORECAST_CLOUDY)
-d = decide_discharge(inp, _ref_date=REF_SAB)
-print(f"  Batería 40% + soleado día1 + nublado día2: blocked={d.discharge_blocked}, deficit={d.deficit_day2_kwh}")
-assert d.discharge_blocked
-assert d.deficit_day2_kwh > 0
-ok("déficit en día 2 → bloquear descarga")
-
-inp = make_inp(70, forecast_day1=FORECAST_CLOUDY, forecast_day2=FORECAST_CLOUDY)
-d = decide_discharge(inp, _ref_date=REF_SAB)
-print(f"  Batería 70% + nublado nublado: blocked={d.discharge_blocked}")
-assert d.discharge_blocked
-ok("ambos días nublados + batería media → bloquear")
-
-inp = make_inp(95, forecast_day1=FORECAST_SUNNY, forecast_day2=FORECAST_CLOUDY)
-d = decide_discharge(inp, _ref_date=REF_SAB)
-print(f"  Batería 95% + soleado día1 + nublado día2: blocked={d.discharge_blocked}, end_day1={d.energy_end_day1_kwh}")
-ok(f"batería muy alta → {'bloquear' if d.discharge_blocked else 'descarga libre'} (deficit={d.deficit_day2_kwh} kWh)")
+inp = make_inp(datetime(2026, 7, 6, 23, 55), 60, [SUNNY] * 4)
+c, d = decide(inp)
+check("noche laborable soleada, SOC 60%: ni carga ni bloqueo",
+      not c.charge_needed and not d.discharge_blocked, (c, d))
 
 
 # ---------------------------------------------------------------------------
-# Tests de decide_discharge — ejecución en madrugada
+# Carga de red: solo para las horas caras de mañana
 # ---------------------------------------------------------------------------
 
-print("\n=== decide_discharge — ejecución en madrugada ===")
+print("\n=== carga de red ===")
+lun = datetime(2026, 11, 9, 23, 55)   # → noche del martes 10/11
+inp = make_inp(lun, 40, [POOR, MEDIUM, MEDIUM, MEDIUM])
+c, d = decide(inp)
+check("SOC 40% y martes malo: carga", c.charge_needed, c)
+check("objetivo por encima del SOC actual", c.target_soc_pct > 40, c.target_soc_pct)
+check("cargando, 6.3.2 no se toca (6.3.1 ya retiene la batería)", not d.discharge_blocked, d)
+check("+kWh = objetivo − actual",
+      abs(c.to_charge_kwh - (c.target_kwh - 0.40 * CAP)) < 0.02, c)
+check("al alba llega con el objetivo", abs(c.energy_at_dawn_kwh - c.target_kwh) < 0.01, c)
 
-# ref=sábado → mañana=domingo (valle) → evalúa bloqueo
-inp = make_inp(40, forecast_day1=FORECAST_SUNNY, forecast_day2=FORECAST_CLOUDY)
-d = decide_discharge(inp, _ref_date=date(2026, 4, 11))
-print(f"\n  Ref=sábado + déficit día2: blocked={d.discharge_blocked}")
-assert d.discharge_blocked
-ok("ref=sábado → mañana=domingo valle → bloquea descarga")
+# El objetivo cubre el consumo diurno menos el sol, más el margen, sobre el mínimo.
+day_cons = 10.724 - 2.607
+solar = _day_solar(inp, 0)
+esperado = 0.30 * CAP + 1.0 + day_cons - solar
+check("objetivo = mínimo + margen + consumo diurno − sol (día sin excedente)",
+      abs(c.target_kwh - esperado) < 0.05, (c.target_kwh, esperado))
 
-# ref=domingo → mañana=lunes (laborable) → descarga libre
-inp = make_inp(40, forecast_day1=FORECAST_SUNNY, forecast_day2=FORECAST_CLOUDY)
-d = decide_discharge(inp, _ref_date=date(2026, 4, 12))
-print(f"  Ref=domingo → mañana=lunes: blocked={d.discharge_blocked}")
-assert not d.discharge_blocked
-ok("ref=domingo → mañana=lunes laborable → descarga libre")
+c0, _ = decide(make_inp(lun, 40, [POOR, MEDIUM, MEDIUM, MEDIUM], safety_margin_kwh=0.0))
+check("el margen se suma una vez al objetivo",
+      abs((c.target_kwh - c0.target_kwh) - 1.0) < 0.01, (c.target_kwh, c0.target_kwh))
+
+# Mañana malo pero el resto del horizonte da igual: solo se carga para mañana.
+c1, _ = decide(make_inp(lun, 40, [POOR, (0, 0, 0), (0, 0, 0), (0, 0, 0)]))
+check("el horizonte no infla la carga (la noche siguiente se vuelve a cargar)",
+      abs(c1.target_kwh - c.target_kwh) < 0.01, (c1.target_kwh, c.target_kwh))
+
+inp = make_inp(datetime(2026, 11, 13, 23, 55), 30, [(0, 0, 0)] * 4)   # viernes → sábado
+c, d = decide(inp)
+check("día valle con la batería en el mínimo: no carga", not c.charge_needed, c)
+
+# Con la batería suficiente para mañana solo si no se usa de noche → bloquear.
+need = _plan(make_inp(lun, 50, [POOR, MEDIUM, MEDIUM, MEDIUM])).reserve
+soc = (need + 1.0) / CAP * 100      # cubre mañana, pero no tras gastar 2,6 kWh de noche
+inp = make_inp(lun, soc, [POOR, MEDIUM, MEDIUM, MEDIUM])
+c, d = decide(inp)
+check("cubre mañana solo si no la usa de noche: bloquea sin cargar",
+      d.discharge_blocked and not c.charge_needed, (c, d))
+check("motivo: horas caras de mañana", "horas caras" in d.reason, d.reason)
+
+inp = make_inp(datetime(2026, 11, 10, 2, 30), 40, [POOR, MEDIUM, MEDIUM, MEDIUM])
+c, _ = decide(inp)
+check("02:30 del martes: el mismo tramo, todavía con ventana de carga", c.charge_needed, c)
 
 
 # ---------------------------------------------------------------------------
-# Tests de charge_summary / discharge_summary
+# Rendimiento, pesimismo y horizonte
 # ---------------------------------------------------------------------------
 
-print("\n=== summaries con _ref_date ===")
+print("\n=== parámetros ===")
+# Sin sol que reponga nada y sin pérdidas, usar o no la batería sale igual → libre.
+args = (SUN_2355, 98, [MEDIUM, POOR, MEDIUM, MEDIUM])
+_, d1 = decide(make_inp(*args, battery_roundtrip_efficiency=1.0))
+_, d9 = decide(make_inp(*args, battery_roundtrip_efficiency=0.9))
+check("rendimiento 1.0: empate → libre", not d1.discharge_blocked, d1)
+check("rendimiento 0.9: las pérdidas inclinan a bloquear", d9.discharge_blocked, d9)
 
-# ref=jueves → mañana=viernes 17/04, pasado=sábado 18/04
-REF_JUE = date(2026, 4, 16)
+inp = make_inp(SAT_2355, 89, [MEDIUM] * 4, risk_factor_step_per_day=0.15)
+sol = [_day_solar(inp, k) for k in range(4)]
+check("misma previsión → menos solar efectiva cuanto más lejos",
+      sol[0] > sol[1] > sol[2] > sol[3], sol)
+inp = make_inp(SAT_2355, 89, [MEDIUM] * 4, risk_factor=0.9, risk_factor_step_per_day=0.5)
+check("el factor de riesgo no pasa de 1 (p10 puro)",
+      abs(_day_solar(inp, 3) - 3.18 * 0.888) < 0.01, _day_solar(inp, 3))
 
-inp = make_inp(50, forecast_day1=FORECAST_MEDIUM, forecast_day2=FORECAST_MEDIUM)
-r   = decide_charge(inp, _ref_date=REF_JUE)
-s   = charge_summary(inp, r, _ref_date=REF_JUE)
-assert "viernes" in s, f"Se esperaba 'viernes' en el resumen:\n{s}"
-assert "17/04" in s
-ok("charge_summary muestra viernes 17/04 cuando ref=jueves")
+inp = make_inp(SUN_2355, 98, [MEDIUM])
+c, d = decide(inp)
+check("horizonte de un día (Solcast corto o caído): decide igual", isinstance(d.discharge_blocked, bool))
 
-d = decide_discharge(inp, _ref_date=REF_JUE)
-s = discharge_summary(inp, d, _ref_date=REF_JUE)
-assert "viernes" in s
-assert "sábado" in s
-ok("discharge_summary muestra día1=viernes y día2=sábado")
+try:
+    bad = make_inp(SUN_2355, 98, [MEDIUM, POOR])
+    bad.solar_days = bad.solar_days[1:]
+    decide(bad)
+    fail("previsión desalineada con el tramo debería fallar")
+except ValueError:
+    ok("previsión que no empieza en el día del tramo → ValueError")
+
+
+# ---------------------------------------------------------------------------
+# Log
+# ---------------------------------------------------------------------------
+
+print("\n=== one-liners y resumen ===")
+inp = make_inp(lun, 40, [POOR, MEDIUM, MEDIUM, MEDIUM])
+c, d = decide(inp)
+l = charge_oneliner(inp, c)
+check("[CARGA] SÍ con alba (noche laborable)", l.startswith("[CARGA] SÍ → SOC") and "→ alba " in l, l)
+check("[DESCARGA] LIBRE", discharge_oneliner(inp, d).startswith("[DESCARGA] LIBRE ·"))
+
+inp = make_inp(SAT_2355, 89, [(3.93, 6.69, 9.0), MEDIUM, POOR, MEDIUM])
+c, d = decide(inp)
+l = charge_oneliner(inp, c)
+check("[CARGA] NO en día valle, sin «alba» (el email no pinta la fila)",
+      l.startswith("[CARGA] NO · día valle") and "→ alba " not in l and "fin valle" in l, l)
+l = discharge_oneliner(inp, d)
+check("[DESCARGA] BLOQUEADA con ahorro y horizonte",
+      l.startswith("[DESCARGA] BLOQUEADA ·") and "ahorra" in l and "horizonte 4 días (dom–mié)" in l, l)
+s = decision_summary(inp, c, d)
+check("el resumen lista los cuatro días", all(x in s for x in ("dom 08/11", "lun 09/11", "mar 10/11", "mié 11/11")), s)
+
+d0 = DaySolar.from_totals(date(2026, 11, 8), 3.0, 6.0, 9.0)
+check("DaySolar.from_totals conserva los totales",
+      (d0.totals().p10, d0.totals().p50, d0.totals().p90) == (3.0, 6.0, 9.0), d0.totals())
 
 
 # ---------------------------------------------------------------------------

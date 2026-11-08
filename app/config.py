@@ -25,7 +25,7 @@ class SolcastConfig(BaseModel):
     api_key: str
     resource_id: str
     base_url: str = "https://api.solcast.com.au"
-    forecast_hours: int = 48
+    forecast_hours: int = 120   # v2.0: cubre horizon_days (4) + 1
     cache_ttl_hours: int = 4   # horas de validez de la caché local
 
 
@@ -79,6 +79,9 @@ class TariffConfig(BaseModel):
     # Acepta una hora ("03:00"), varias separadas por coma ("19:00, 03:00")
     # o una lista YAML. Vacío/null = desactivado. Se normaliza a lista ordenada.
     schedule_recheck_at: List[str] = []
+    # Igual que schedule_recheck_at, pero solo se ejecutan si HOY es día valle
+    # (fin de semana o festivo), cuando la reserva está aplicándose (v2.0).
+    schedule_recheck_valley_at: List[str] = []
     weekend_days: List[int] = [5, 6]   # 0=lunes..6=domingo
     holidays: List[str] = []           # ["YYYY-MM-DD", ...]
     periods: TariffPeriods
@@ -93,9 +96,9 @@ class TariffConfig(BaseModel):
     def coerce_holidays_to_str(cls, v):
         return [d.isoformat() if hasattr(d, "isoformat") else str(d) for d in (v or [])]
 
-    @field_validator("schedule_recheck_at", mode="before")
+    @field_validator("schedule_recheck_at", "schedule_recheck_valley_at", mode="before")
     @classmethod
-    def coerce_recheck_times(cls, v):
+    def coerce_recheck_times(cls, v, info):
         """Normaliza a lista de "HH:MM" ordenada, sin duplicados.
 
         Un formato inválido aborta el arranque en vez de desactivarse en
@@ -117,7 +120,7 @@ class TariffConfig(BaseModel):
                     raise ValueError
             except ValueError:
                 raise ValueError(
-                    f"tariff.schedule_recheck_at: {s!r} no es una hora válida; "
+                    f"tariff.{info.field_name}: {s!r} no es una hora válida; "
                     f"se esperaba HH:MM (ej. '03:00' o '19:00, 03:00')"
                 )
             norm = f"{hh:02d}:{mm:02d}"
@@ -176,6 +179,15 @@ class ChargingConfig(BaseModel):
     # deslizante hace que el valor siga la estación (verano con AC vs invierno).
     daily_consumption_min_days_in_window: int = Field(default=14, ge=1)
     daily_consumption_window_days: int = Field(default=30, ge=7)
+    # v2.0 — días que mira la decisión (el del tramo valle incluido). Solcast
+    # debe cubrirlos enteros: solcast.forecast_hours ≥ 24·(horizon_days + 1).
+    horizon_days: int = Field(default=4, ge=1, le=7)
+    # v2.0 — pesimismo creciente con la distancia: rf del día k (0 = el del
+    # tramo) = risk_factor + k · step, con tope 1 (p10 puro).
+    risk_factor_step_per_day: float = Field(default=0.15, ge=0.0, le=1.0)
+    # v2.0 — rendimiento red → batería → casa. Decide si compensa usar la batería
+    # en un tramo valle: lo que haya que reponer después de red cuesta ÷ esto.
+    battery_roundtrip_efficiency: float = Field(default=0.9, gt=0.5, le=1.0)
 
     @field_validator("max_soc_pct")
     @classmethod

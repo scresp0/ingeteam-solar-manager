@@ -22,14 +22,14 @@ que hoy no existe.
 """
 import re
 import sys
-from datetime import date, datetime
+from datetime import date, datetime, time, timedelta
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from app.decision import (
-    DecisionInput, SolarForecast, charge_oneliner, decide_charge,
-    decide_discharge, discharge_oneliner,
+    DaySolar, DecisionInput, charge_oneliner, decide, discharge_oneliner,
+    operating_day,
 )
 from app.version import VERSION
 from app.notifier import (
@@ -58,10 +58,13 @@ BASE = dict(
 )
 
 
-def _inp(soc, p10, p50, **kw):
-    f = SolarForecast(p10=p10, p50=p50, p90=p50 + 4)
-    return DecisionInput(forecast_day1=f, forecast_day2=f,
-                         soc_actual_pct=soc, **{**BASE, **kw})
+def _inp(soc, p10, p50, ref, **kw):
+    """Ciclo de las 23:55 del día `ref`, con la misma previsión todo el horizonte."""
+    now = datetime.combine(ref, time(23, 55))
+    day0 = operating_day(now, BASE["weekend_days"], BASE["holidays"])
+    days = [DaySolar.from_totals(day0 + timedelta(days=k), p10, p50, p50 + 4) for k in range(4)]
+    return DecisionInput(forecast_day1=days[0].totals(), forecast_day2=days[1].totals(),
+                         soc_actual_pct=soc, now=now, solar_days=days, **{**BASE, **kw})
 
 
 def _linea(msg, nivel="INFO", logger="app.main"):
@@ -72,9 +75,8 @@ def _linea(msg, nivel="INFO", logger="app.main"):
 def log_de_ciclo(soc=40.0, p10=6.0, p50=10.0, ref=date(2026, 8, 20),
                  dinamicos=True, dry_run=False, antes=("DESACTIVADA", "LIBRE")):
     """Reproduce el log de un ciclo real usando los generadores de verdad."""
-    inp = _inp(soc, p10, p50)
-    carga = decide_charge(inp, _ref_date=ref)
-    descarga = decide_discharge(inp, _ref_date=ref)
+    inp = _inp(soc, p10, p50, ref)
+    carga, descarga = decide(inp)
 
     lineas = [_linea(f"SOC actual: {soc}% ({soc / 100 * 22.55:.2f} kWh)",
                      logger="app.inverter")]
@@ -92,8 +94,8 @@ def log_de_ciclo(soc=40.0, p10=6.0, p50=10.0, ref=date(2026, 8, 20),
         ]
     lineas += [
         _linea(f"[ANTES] Carga (6.3.1): {antes[0]} | Descarga (6.3.2): {antes[1]}"),
-        _linea(charge_oneliner(inp, carga, _ref_date=ref)),
-        _linea(discharge_oneliner(inp, descarga, _ref_date=ref)),
+        _linea(charge_oneliner(inp, carga)),
+        _linea(discharge_oneliner(inp, descarga)),
     ]
     despues_carga = (f"ACTIVA (SOC {int(carga.target_soc_pct)}%)"
                      if carga.charge_needed else "DESACTIVADA")
@@ -113,7 +115,7 @@ def test_parse_decision():
      rf, rf_din, bias, bias_din, dawn) = _parse_decision(log)
 
     check("lee el SOC del log", soc == 30.0, soc)
-    check("la decisión coincide con decide_charge",
+    check("la decisión coincide con decide()",
           charge is carga.charge_needed and charge is True, (charge, carga.charge_needed))
     check("lee la solar efectiva del one-liner",
           forecast == carga.solar_effective_kwh, (forecast, carga.solar_effective_kwh))

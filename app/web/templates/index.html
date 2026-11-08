@@ -1746,7 +1746,13 @@ const CONFIG_SCHEMA = [
           { key: 'max_soc_pct',          label: 'SOC máximo (%)',                  type: 'number', min: 0,   max: 100, step: 1,
             help: 'Tope de carga. Debe ser mayor que el SOC mínimo, y mayor que el SOC de balanceo si este está activo.' },
           { key: 'safety_margin_kwh',    label: 'Margen de seguridad (kWh)',       type: 'number', min: 0,             step: 0.1,
-            help: 'Colchón que se suma al déficit calculado. Absorbe imprevistos como los picos de Peak-Shaving.' },
+            help: 'Colchón que se suma una vez a la reserva (al primer tramo caro del horizonte). Absorbe imprevistos como los picos de Peak-Shaving.' },
+          { key: 'horizon_days',         label: 'Horizonte (días)',                type: 'number', min: 1,   max: 7,   step: 1,
+            help: 'Días que mira la decisión, el del tramo valle incluido. Solcast debe cubrirlos enteros: horas de forecast ≥ 24·(horizonte + 1).' },
+          { key: 'risk_factor_step_per_day', label: 'Pesimismo extra por día',     type: 'number', min: 0,   max: 1,   step: 0.05,
+            help: 'Se suma al factor de riesgo por cada día de distancia (tope 1 = p10 puro): la previsión lejana acierta menos.' },
+          { key: 'battery_roundtrip_efficiency', label: 'Rendimiento ida y vuelta', type: 'number', min: 0.5, max: 1, step: 0.01,
+            help: 'Red → batería → casa. Usar la batería en un tramo valle solo compensa si lo que haya que reponer luego de red (÷ rendimiento) cuesta menos que tirar de red ahora.' },
           { key: 'night_consumption_kwh',label: 'Consumo nocturno fallback (kWh)', type: 'number', min: 0,             step: 0.1,
             help: 'Consumo estimado 00:00–08:00 mientras no haya días suficientes en InfluxDB.' },
           { key: 'solar_bias_factor',    label: 'Calibración solar fallback',      type: 'number', min: 0.5, max: 1.5, step: 0.01,
@@ -1858,7 +1864,9 @@ const CONFIG_SCHEMA = [
           { key: 'schedule_at',         label: 'Hora ciclo nocturno (HH:MM)', type: 'text', placeholder: '23:55',
             help: 'El ciclo canónico. Único que trabaja con las condiciones para las que se diseñó el algoritmo.' },
           { key: 'schedule_recheck_at', label: 'Horas de re-evaluación', type: 'text', placeholder: '19:00, 03:00', nullable: true,
-            help: 'Varias separadas por coma; vacío = desactivado. Ojo con las horas de tarde: el consumo de la tarde-noche no se descuenta, así que la decisión es optimista.' },
+            help: 'Varias separadas por coma; vacío = desactivado. Ojo con las horas de tarde de un laborable: el consumo de la tarde-noche no se descuenta, así que la decisión es optimista.' },
+          { key: 'schedule_recheck_valley_at', label: 'Re-evaluación solo en días valle', type: 'text', placeholder: '16:00', nullable: true,
+            help: 'Como las anteriores, pero solo se ejecutan si hoy es fin de semana o festivo: revisan la reserva con la previsión actualizada mientras se aplica. Vacío = desactivado.' },
           { key: 'night_cutoff_hour',   label: 'Hora límite madrugada (0–12)', type: 'number', min: 0, max: 12, step: 1,
             help: 'Antes de esta hora, la ejecución cuenta como la noche del día anterior. Debe ser ≤ fin del valle.' },
         ],
@@ -2319,12 +2327,13 @@ function _validateConfig(values) {
       fail(section, key, `Hora inválida: se espera HH:MM.`);
     }
   }
-  const rc = cur('tariff', 'schedule_recheck_at');
-  if (rc) {
+  for (const key of ['schedule_recheck_at', 'schedule_recheck_valley_at']) {
+    const rc = cur('tariff', key);
+    if (!rc) continue;
     for (const part of String(rc).split(',')) {
       const s = part.trim();
       if (s && !/^([01]?\d|2[0-3]):[0-5]\d$/.test(s)) {
-        fail('tariff', 'schedule_recheck_at', `Hora inválida: ${s}. Se esperan horas HH:MM separadas por coma.`);
+        fail('tariff', key, `Hora inválida: ${s}. Se esperan horas HH:MM separadas por coma.`);
         break;
       }
     }

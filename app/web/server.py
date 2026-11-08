@@ -65,6 +65,7 @@ _EDITABLE_FIELDS: dict[str, dict[str, tuple[str, str | None]]] = {
     "tariff": {
         "schedule_at":         ("time_hhmm",    None),
         "schedule_recheck_at": ("str_nullable", None),
+        "schedule_recheck_valley_at": ("str_nullable", None),
         "night_cutoff_hour":   ("int",          None),
         "weekend_days":        ("int_list",     None),
         "holidays":            ("date_list",    None),
@@ -84,6 +85,9 @@ _EDITABLE_FIELDS: dict[str, dict[str, tuple[str, str | None]]] = {
         "solar_bias_window_days":              ("int",   None),
         "daily_consumption_min_days_in_window": ("int",  None),
         "daily_consumption_window_days":        ("int",  None),
+        "horizon_days":                         ("int",  None),
+        "risk_factor_step_per_day":             ("float", None),
+        "battery_roundtrip_efficiency":         ("float", None),
     },
     "charge_current": {
         "enabled":                          ("bool",  None),

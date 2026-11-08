@@ -3,15 +3,16 @@ main.py — punto de entrada del contenedor.
 
 Flujo completo (run):
   1. Cargar configuración
-  2. Obtener previsión solar de Solcast (día 1 y día 2)
+  2. Obtener previsión solar de Solcast (horizonte de charging.horizon_days días)
   3. Leer SOC actual del inversor vía MODBUS
-  4. decide_charge  → ¿cargar batería esta noche?
-  5. decide_discharge → ¿bloquear descarga mañana?
+  4-5. decide → reserva para los días siguientes; en el tramo valle: libre,
+       bloquear la descarga o cargar de red (v2.0)
   6. Configurar inversor (6.3.1 carga + 6.3.2 descarga)
   7. Leer stats del día anterior y guardar en InfluxDB
   8. Enviar email de notificación
 
-Re-evaluación (run_recheck), ejecutada a cada hora de tariff.schedule_recheck_at:
+Re-evaluación (run_recheck), ejecutada a cada hora de tariff.schedule_recheck_at
+(y de schedule_recheck_valley_at si hoy es día valle):
   Repite pasos 2-6 con el SOC del momento, que ya refleja el consumo y la
   producción solar reales. Si la decisión cambia respecto al estado del inversor,
   reescribe y notifica por email; si no, sale sin tocar nada ni escribir
@@ -25,11 +26,10 @@ from pathlib import Path
 
 from app.version import VERSION
 from app.config import load_config, AppConfig
-from app.solcast import get_two_day_forecast, get_day1_intervals, get_today_intervals, SolcastError
+from app.solcast import get_solar_days, get_day1_intervals, get_today_intervals, SolcastError
 from app.inverter import read_inverter_state, read_schedule_state, InverterError, InverterState
 from app.decision import (
-    DecisionInput, decide_charge, decide_discharge,
-    charge_summary, discharge_summary,
+    DecisionInput, DaySolar, decide, decision_summary, operating_day,
     charge_oneliner, discharge_oneliner,
     SolarForecast, ChargeDecision, DischargeDecision,
 )
@@ -96,27 +96,33 @@ def _collect_decision_inputs(
 ) -> tuple[DecisionInput, InverterState | None, list[dict]]:
     """
     Recoge previsión Solcast, lee MODBUS y parámetros dinámicos.
-    Devuelve el DecisionInput listo para decide_charge/decide_discharge,
+    Devuelve el DecisionInput listo para decision.decide,
     junto con el estado del inversor (o None si falló) y los intervalos
     del día 1 de Solcast (para write_half_hour_forecast).
     """
-    # 1. Previsión solar
+    # 1. Previsión solar del horizonte, desde el día del tramo valle que se decide
+    from datetime import datetime, timedelta
+    from zoneinfo import ZoneInfo
+    now = datetime.now(ZoneInfo(cfg.system.timezone)).replace(tzinfo=None)
+    day0 = operating_day(now, cfg.tariff.weekend_days, cfg.tariff.holidays)
+    horizon = cfg.charging.horizon_days
     intervals_day1: list[dict] = []
     if cfg.system.dry_run:
-        forecast_day1 = SolarForecast(p10=10.0, p50=20.0, p90=30.0)
-        forecast_day2 = SolarForecast(p10=8.0, p50=18.0, p90=28.0)
-        logger.info("DRY RUN: previsión ficticia día1=10/20/30 kWh, día2=8/18/28 kWh")
+        solar_days = [DaySolar.from_totals(day0 + timedelta(days=k), 10.0, 20.0, 30.0)
+                      for k in range(horizon)]
+        logger.info(f"DRY RUN: previsión ficticia de 10/20/30 kWh para {horizon} días")
     else:
         try:
             logger.info("Obteniendo previsión solar de Solcast...")
-            cutoff = cfg.tariff.night_cutoff_hour
-            forecast_day1, forecast_day2 = get_two_day_forecast(cfg.solcast, cfg.system.timezone, cutoff)
-            intervals_day1 = get_day1_intervals(cfg.solcast, cfg.system.timezone, cutoff)
+            solar_days = get_solar_days(cfg.solcast, day0, horizon, cfg.system.timezone)
+            intervals_day1 = get_day1_intervals(
+                cfg.solcast, cfg.system.timezone, cfg.tariff.night_cutoff_hour)
         except SolcastError as e:
             logger.error(f"Error al obtener previsión solar: {e}")
-            logger.warning("Usando previsión conservadora de 0 kWh como fallback")
-            forecast_day1 = SolarForecast(p10=0.0, p50=0.0, p90=0.0)
-            forecast_day2 = SolarForecast(p10=0.0, p50=0.0, p90=0.0)
+            logger.warning("Usando previsión conservadora de 0 kWh (solo el día del tramo) como fallback")
+            solar_days = [DaySolar(day0, [])]
+    forecast_day1 = solar_days[0].totals()
+    forecast_day2 = solar_days[1].totals() if len(solar_days) > 1 else SolarForecast(0.0, 0.0, 0.0)
 
     # 2. Estado actual del inversor vía MODBUS
     state: InverterState | None = None
@@ -177,7 +183,7 @@ def _collect_decision_inputs(
         )
 
     # 3b. Consumo diario dinámico. Es el fallback `average_daily_consumption_kwh`
-    # el que se calibra aquí; `decide_charge` deriva el consumo diurno restando
+    # el que se calibra aquí; la decisión deriva el consumo diurno restando
     # (`daily − night`), así que dejar este fijo mientras el nocturno se movía
     # solo hacía que el diurno absorbiera el error de ambos.
     daily_consumption_kwh = cfg.installation.average_daily_consumption_kwh
@@ -266,6 +272,10 @@ def _collect_decision_inputs(
         safety_margin_kwh=cfg.charging.safety_margin_kwh,
         weekend_days=cfg.tariff.weekend_days,
         holidays=cfg.tariff.holidays,
+        now=now,
+        solar_days=solar_days,
+        risk_factor_step_per_day=cfg.charging.risk_factor_step_per_day,
+        battery_roundtrip_efficiency=cfg.charging.battery_roundtrip_efficiency,
     )
 
     return inp, state, intervals_day1
@@ -403,14 +413,11 @@ def _run(cfg: AppConfig, logger: logging.Logger, notifier: CycleEmailNotifier) -
 
     inp, state, intervals_day1 = _collect_decision_inputs(cfg, logger)
 
-    cutoff = cfg.tariff.night_cutoff_hour
-    charge    = decide_charge(inp, dry_run=cfg.system.dry_run, night_cutoff_hour=cutoff)
-    discharge = decide_discharge(inp, night_cutoff_hour=cutoff)
+    charge, discharge = decide(inp, dry_run=cfg.system.dry_run)
 
-    logger.info(charge_oneliner(inp, charge, night_cutoff_hour=cutoff))
-    logger.debug("\n" + charge_summary(inp, charge, night_cutoff_hour=cutoff))
-    logger.info(discharge_oneliner(inp, discharge, night_cutoff_hour=cutoff))
-    logger.debug("\n" + discharge_summary(inp, discharge, night_cutoff_hour=cutoff))
+    logger.info(charge_oneliner(inp, charge))
+    logger.info(discharge_oneliner(inp, discharge))
+    logger.debug("\n" + decision_summary(inp, charge, discharge))
 
     schedule_before = _read_schedule_before(cfg, logger)
     charge_upd, discharge_upd, charge_soc_target = _needs_update(schedule_before, charge, discharge)
@@ -452,14 +459,15 @@ def run_recheck(cfg: AppConfig) -> bool:
     Re-evaluación de la decisión (cada tariff.schedule_recheck_at, p.ej. 19:00 y 03:00).
 
     Recoge inputs frescos (SOC actual, que ya incorpora el consumo y la producción
-    solar reales del día), recalcula decide_charge/decide_discharge y, si la decisión
+    solar reales del día), recalcula la decisión y, si la decisión
     difiere del estado actual del inversor, la aplica y notifica por email.
     Si no difiere, sale silenciosamente.
 
-    Ojo con las horas de tarde: el algoritmo parte del SOC actual y solo descuenta
-    el consumo nocturno (00:00–07:59), así que a las 19:00 el consumo de la tarde
-    aún no se resta → la decisión es optimista respecto a la de las 23:55, que es
-    la canónica. Ver la nota de reference_date en CLAUDE.md.
+    Desde v2.0 la decisión se refiere al tramo valle en curso o al siguiente
+    (`decision.operating_day`): a media tarde de un día valle, el resto de ese
+    día; a media tarde de un laborable, la noche siguiente — en ese caso el
+    consumo de la tarde no se descuenta y la decisión sale optimista (el ciclo
+    de las 23:55 es el canónico).
 
     NO escribe ciclo_carga ni stats en InfluxDB: el ciclo de las 23:55 ya lo hizo
     y un segundo ciclo_carga del mismo día tendría timestamp en madrugada UTC,
@@ -473,20 +481,17 @@ def run_recheck(cfg: AppConfig) -> bool:
 
 
 def _run_recheck(cfg: AppConfig, logger: logging.Logger, notifier: CycleEmailNotifier) -> bool:
-    logger.info("=== Re-evaluación nocturna de la decisión de carga ===")
+    logger.info("=== Re-evaluación de la decisión de carga ===")
     if cfg.system.dry_run:
         logger.info("Modo DRY RUN activo — no se modificará el inversor")
 
     inp, _state, _intervals = _collect_decision_inputs(cfg, logger)
 
-    cutoff = cfg.tariff.night_cutoff_hour
-    charge    = decide_charge(inp, dry_run=cfg.system.dry_run, night_cutoff_hour=cutoff)
-    discharge = decide_discharge(inp, night_cutoff_hour=cutoff)
+    charge, discharge = decide(inp, dry_run=cfg.system.dry_run)
 
-    logger.info(charge_oneliner(inp, charge, night_cutoff_hour=cutoff))
-    logger.debug("\n" + charge_summary(inp, charge, night_cutoff_hour=cutoff))
-    logger.info(discharge_oneliner(inp, discharge, night_cutoff_hour=cutoff))
-    logger.debug("\n" + discharge_summary(inp, discharge, night_cutoff_hour=cutoff))
+    logger.info(charge_oneliner(inp, charge))
+    logger.info(discharge_oneliner(inp, discharge))
+    logger.debug("\n" + decision_summary(inp, charge, discharge))
 
     schedule_before = _read_schedule_before(cfg, logger)
     charge_upd, discharge_upd, charge_soc_target = _needs_update(schedule_before, charge, discharge)
