@@ -11,7 +11,7 @@ solcast:
   api_key: "REQUERIDO"
   resource_id: "REQUERIDO"
   base_url: "https://api.solcast.com.au"
-  forecast_hours: 48
+  forecast_hours: 120   # debe cubrir charging.horizon_days + 1 días
   cache_ttl_hours: 4    # horas de validez de la caché local de Solcast
 
 # -----------------------------------------------------------------------------
@@ -76,6 +76,11 @@ tariff:
   # el bloqueo (Prog 2 = 6.3.2) pasa a aplicar YA, no a medianoche.
   schedule_recheck_at: "19:00, 03:00"
 
+  # Re-evaluaciones que solo se ejecutan si HOY es día valle (fin de semana o
+  # festivo): revisan con la previsión actualizada si conviene seguir usando la
+  # batería o bloquearla durante el resto del día (v2.0). Vacío = desactivado.
+  schedule_recheck_valley_at: "16:00"
+
   # Hora límite de "madrugada" (0-12).
   # Si el programa se ejecuta ANTES de esta hora, actúa como si fuera
   # la noche del día anterior (cubre retrasos del scheduler o reinicios
@@ -134,6 +139,10 @@ charging:
   # quedarse clavado en una media anual que no representa a ningún mes.
   daily_consumption_window_days: 30
   daily_consumption_min_days_in_window: 14
+  # v2.0 — decisión sobre varios días.
+  horizon_days: 4                     # días que mira la decisión, el del tramo valle incluido
+  risk_factor_step_per_day: 0.15      # pesimismo extra por día de distancia (tope rf = 1 → p10)
+  battery_roundtrip_efficiency: 0.9   # red → batería → casa: lo que haya que reponer de red cuesta ÷ esto
 
 # -----------------------------------------------------------------------------
 # Corriente máxima de carga (control dinámico para reducir calor)

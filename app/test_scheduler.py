@@ -195,6 +195,50 @@ def test_reprogramacion(tmp):
         sched._SCHEDULER = original
 
 
+def test_recheck_dias_valle(tmp):
+    print("=== Re-evaluación solo en días valle (v2.0) ===")
+    from datetime import date, datetime as real_dt
+    from unittest.mock import patch
+    cfg = carga(tmp, YAML_BASE.replace(
+        'schedule_recheck_at: "19:00, 03:00"',
+        'schedule_recheck_at: "02:30"\n  schedule_recheck_valley_at: "16:00"\n  holidays: ["2026-12-08"]'))
+    s = SchedulerFalso()
+    sched._register_jobs(s, cfg, cfg.system.timezone)
+    check("se registra la de días valle a su hora",
+          s.horario("charge_recheck_valley_1") == "16:00", sorted(s.jobs))
+    check("y la normal sigue aparte", s.horario("charge_recheck_1") == "02:30")
+
+    llamadas = []
+    def dia(d):
+        class _Dt(real_dt):
+            @classmethod
+            def now(cls, tz=None):
+                return real_dt.combine(d, real_dt.min.time()).replace(hour=16, tzinfo=tz)
+        return patch("datetime.datetime", _Dt)
+    real = sched._run_recheck_job
+    sched._run_recheck_job = lambda c: llamadas.append(c)
+    try:
+        for d, esperado, desc in [
+            (date(2026, 11, 9), 0, "lunes → no se ejecuta"),
+            (date(2026, 11, 8), 1, "domingo → se ejecuta"),
+            (date(2026, 12, 8), 1, "martes festivo → se ejecuta"),
+        ]:
+            llamadas.clear()
+            with dia(d):
+                sched._run_recheck_valley_job(cfg)
+            check(desc, len(llamadas) == esperado, llamadas)
+    finally:
+        sched._run_recheck_job = real
+
+    try:
+        carga(tmp, YAML_BASE.replace('schedule_recheck_at: "19:00, 03:00"',
+                                     'schedule_recheck_valley_at: "25:00"'))
+        check("una hora inválida aborta la carga", False)
+    except Exception as e:
+        check("una hora inválida aborta la carga y nombra el campo",
+              "schedule_recheck_valley_at" in str(e), str(e)[:120])
+
+
 def main():
     with tempfile.TemporaryDirectory() as d:
         tmp = Path(d)
@@ -202,6 +246,7 @@ def main():
         test_registro_de_jobs(tmp)
         test_schedule_at_invalido(tmp)
         test_reprogramacion(tmp)
+        test_recheck_dias_valle(tmp)
 
     print()
     if failed:

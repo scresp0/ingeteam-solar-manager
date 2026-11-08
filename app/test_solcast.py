@@ -166,6 +166,37 @@ def main():
         except sc.SolcastError:
             got = "SolcastError"
         check("forecast_hours=24 → sin fallback a caducada", got, "SolcastError")
+
+        # ── get_solar_days: franjas por día del horizonte (v2.0) ────────────
+        print("=== get_solar_days ===")
+        from datetime import date as _date, timezone as _tz
+        def _franjas(desde_utc, horas):
+            out = []
+            t = desde_utc
+            for _ in range(int(horas * 2)):
+                t += timedelta(minutes=30)
+                out.append({"period_end": t.strftime("%Y-%m-%dT%H:%M:%S.0000000Z"),
+                            "pv_estimate10": 1.0, "pv_estimate": 2.0, "pv_estimate90": 3.0})
+            return {"forecasts": out}
+        # Desde el domingo 08/11 23:00 UTC (= lunes 00:00 CET) hasta 72 h después.
+        raw = _franjas(datetime(2026, 11, 8, 23, 0), 72)
+        real_raw = sc._get_raw
+        sc._get_raw = lambda cfg: raw
+        try:
+            dias = sc.get_solar_days(CFG, _date(2026, 11, 9), 4)
+            check("72 h cubren 3 días completos de los 4 pedidos", len(dias), 3)
+            check("cada día con sus 48 franjas", [len(d.slots) for d in dias], [48, 48, 48])
+            check("la franja 23:30–24:00 es del mismo día (hora_fin 24.0)",
+                  dias[0].slots[-1][0], 24.0)
+            check("kWh = kW medios × 0,5 h", dias[0].totals().p50, 48.0)
+            try:
+                sc.get_solar_days(CFG, _date(2026, 11, 20), 4)
+                got = "sin error"
+            except sc.SolcastError:
+                got = "SolcastError"
+            check("sin datos del primer día → SolcastError", got, "SolcastError")
+        finally:
+            sc._get_raw = real_raw
     finally:
         requests.get, sc._fetch_forecasts, sc.CACHE_PATH = real_get, real_fetch, real_path
         sc._last_failure = None

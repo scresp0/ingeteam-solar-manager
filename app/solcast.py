@@ -18,7 +18,7 @@ from zoneinfo import ZoneInfo
 import requests
 
 from app.config import SolcastConfig
-from app.decision import SolarForecast, reference_date
+from app.decision import DaySolar, SolarForecast, reference_date
 
 logger = logging.getLogger(__name__)
 
@@ -157,6 +157,58 @@ def get_two_day_forecast(
         f"({len(intervals_day2)} intervalos)"
     )
     return forecast_day1, forecast_day2
+
+
+def get_solar_days(
+    cfg: SolcastConfig, start_day: date, n_days: int, timezone: str = "Europe/Madrid",
+) -> list[DaySolar]:
+    """Previsión por franjas de 30 min de `n_days` días desde `start_day` (v2.0).
+
+    Corta en el primer día que la caché no cubre hasta las 24:00 (horizonte de
+    Solcast insuficiente o caché caducada servida como fallback): el algoritmo
+    trabaja entonces con menos días. Lanza SolcastError si no cubre ni el primero.
+    Las franjas que acaban en el pasado no vienen en la respuesta: el primer día
+    puede llegar incompleto por delante, que es lo que interesa.
+    """
+    tz = ZoneInfo(timezone)
+    days: dict[date, list] = {}
+    for item in _get_raw(cfg).get("forecasts", []):
+        try:
+            end_str = item["period_end"].rstrip("Z").split(".")[0] + "+00:00"
+            end_local = datetime.fromisoformat(end_str).astimezone(tz)
+        except (KeyError, ValueError):
+            continue
+        d = (end_local - timedelta(minutes=1)).date()
+        end_h = 24.0 if end_local.date() != d else end_local.hour + end_local.minute / 60
+        h = 0.5   # kWh = kW medios × 0,5 h
+        days.setdefault(d, []).append((
+            end_h,
+            item.get("pv_estimate10", 0.0) * h,
+            item.get("pv_estimate", 0.0) * h,
+            item.get("pv_estimate90", 0.0) * h,
+        ))
+
+    out: list[DaySolar] = []
+    for k in range(n_days):
+        d = start_day + timedelta(days=k)
+        slots = sorted(days.get(d, []))
+        if not slots or slots[-1][0] < 24.0:
+            break
+        out.append(DaySolar(d, slots))
+    if not out:
+        raise SolcastError(f"La previsión de Solcast no cubre el {start_day}")
+    if len(out) < n_days:
+        logger.warning(
+            f"Previsión de Solcast solo hasta el {out[-1].day}: horizonte de "
+            f"{len(out)} días en vez de {n_days} (sube solcast.forecast_hours)"
+        )
+    for k, ds in enumerate(out, start=1):
+        t = ds.totals()
+        logger.info(
+            f"Previsión Solcast día {k} ({ds.day}): "
+            f"p10={t.p10} p50={t.p50} p90={t.p90} kWh ({len(ds.slots)} intervalos)"
+        )
+    return out
 
 
 def get_tomorrow_forecast(cfg: SolcastConfig, timezone: str = "Europe/Madrid") -> SolarForecast:

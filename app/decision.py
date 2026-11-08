@@ -1,29 +1,41 @@
 """
-decision.py — lógica de decisión de carga y descarga de baterías.
+decision.py — lógica de decisión de carga y descarga de baterías (v2.0).
 
-Dos funciones independientes:
+Una sola decisión por TRAMO VALLE: el tramo en curso o el siguiente cuando se
+ejecuta (noche 00:00–08:00 de un laborable, o el día entero si es valle).
 
-  decide_charge(inp) → ChargeDecision
-    ¿Cargo batería desde la red esta noche y hasta qué SOC?
-    Solo mira el día 1 (mañana). Si mañana es día valle, nunca carga.
+  decide(inp) → (ChargeDecision, DischargeDecision)
 
-  decide_discharge(inp) → DischargeDecision
-    ¿Bloqueo la descarga de la batería mañana?
-    Solo aplica si mañana es día valle. Mira 2 días para decidir
-    si reservar la batería para el día laborable siguiente.
+  1. CARGA (6.3.1), solo en la noche de un laborable: si ni bloqueando la
+     descarga llega a las 08:00 la energía que piden las horas caras de ese día
+     (más el margen), se carga de red hasta ella. Basta con mirar ese día: la
+     noche siguiente vuelve a haber ventana de carga a precio valle.
+  2. DESCARGA (6.3.2), todo o nada — el inversor no deja reservar una parte
+     (probado el 2026-11-08: con 6.3.1 activa la batería no descarga nada):
+       - se bloquea si usándola no llegaría a cubrir las horas caras de mañana;
+       - si no, se simulan franja a franja los dos escenarios (libre o
+         bloqueada en el tramo) hasta el final del horizonte y gana el que
+         gasta menos red. La energía que falte después en horas caras se repone
+         de red con pérdidas (÷ battery_roundtrip_efficiency), y la que sobre al
+         final vale lo que costaría reponerla. En la práctica: usar la batería
+         en el valle compensa si el sol la va a reponer (se desperdiciaría con
+         la batería llena); si habría que reponerla de red, mejor tirar de red
+         ahora y ahorrarse las pérdidas y el ciclo.
+     La previsión se hace más pesimista con la distancia:
+     rf del día k = risk_factor + k · risk_factor_step_per_day (tope 1 = p10).
 
 is_valley_day(d, weekend_days, holidays) → bool
-    ¿Es el día d un día de tarifa valle todo el día?
-    (fin de semana o festivo)
-
-reference_date(night_cutoff_hour) → date
-    Fecha de referencia nocturna. Si se ejecuta antes de night_cutoff_hour
-    actúa como si fuera la noche del día anterior.
+operating_day(now, weekend_days, holidays) → date   (día del tramo a decidir)
+reference_date(night_cutoff_hour) → date            (solo lo usa solcast.py)
 """
 
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from typing import Optional
+
+NIGHT_END_H = 8.0          # fin del valle nocturno de los laborables
+CHARGE_WINDOW_END_H = 8.0  # 6.3.1 carga de red 00:01–07:59
+SLOT_H = 0.5               # franjas de Solcast
 
 
 # ---------------------------------------------------------------------------
@@ -39,9 +51,36 @@ class SolarForecast:
 
 
 @dataclass
+class DaySolar:
+    """Previsión de un día por franjas de 30 min.
+
+    slots: [(hora_fin_local, p10_kwh, p50_kwh, p90_kwh)] con hora_fin en
+    (0, 24] — la franja 23:30–24:00 tiene hora_fin 24.0 y pertenece a este día.
+    """
+    day: date
+    slots: list = field(default_factory=list)
+
+    def totals(self) -> SolarForecast:
+        return SolarForecast(
+            p10=round(sum(s[1] for s in self.slots), 2),
+            p50=round(sum(s[2] for s in self.slots), 2),
+            p90=round(sum(s[3] for s in self.slots), 2),
+        )
+
+    @classmethod
+    def from_totals(cls, day: date, p10: float, p50: float, p90: float = 0.0,
+                    start_h: float = 8.0, end_h: float = 18.0) -> "DaySolar":
+        """Reparte unos totales en franjas iguales entre start_h y end_h
+        (tests y dry_run, donde no hay franjas reales)."""
+        n = int((end_h - start_h) / SLOT_H)
+        return cls(day, [(start_h + SLOT_H * (i + 1), p10 / n, p50 / n, p90 / n)
+                         for i in range(n)])
+
+
+@dataclass
 class DecisionInput:
-    """Todos los datos necesarios para tomar las decisiones de carga/descarga."""
-    forecast_day1: SolarForecast
+    """Todos los datos necesarios para tomar la decisión."""
+    forecast_day1: SolarForecast       # totales del día del tramo (persistencia y log)
     forecast_day2: SolarForecast
 
     soc_actual_pct: float
@@ -54,13 +93,18 @@ class DecisionInput:
     safety_margin_kwh: float
 
     risk_factor: float
-    # Multiplicador aplicado a solar_effective para corregir el sesgo
+    # Multiplicador aplicado a la solar efectiva para corregir el sesgo
     # sistemático del forecast Solcast (real/p50 medio histórico).
-    # 1.0 = sin corrección. Aplicado dentro de _solar_effective.
     solar_bias_factor: float = 1.0
 
     weekend_days: list = field(default_factory=lambda: [5, 6])
     holidays: list = field(default_factory=list)
+
+    # v2.0
+    now: Optional[datetime] = None     # hora local (naive) de la ejecución
+    solar_days: list = field(default_factory=list)   # [DaySolar], el 1º = día del tramo
+    risk_factor_step_per_day: float = 0.15
+    battery_roundtrip_efficiency: float = 0.9   # red → batería → casa
 
     @property
     def forecast(self) -> SolarForecast:
@@ -69,27 +113,50 @@ class DecisionInput:
 
 @dataclass
 class ChargeDecision:
-    """Resultado de decide_charge."""
+    """Resultado de la decisión de carga (6.3.1)."""
     charge_needed: bool
     target_soc_pct: float
     target_kwh: float
     to_charge_kwh: float
-    solar_effective_kwh: float
+    solar_effective_kwh: float      # solar efectiva del día del tramo, día completo
     energy_stored_kwh: float
-    energy_at_dawn_kwh: float
-    deficit_kwh: float
+    energy_at_dawn_kwh: float       # energía prevista al final del tramo con la acción elegida
+    deficit_kwh: float              # energía que falta para la reserva ni bloqueando
     clamped: bool
-    valley_day_skip: bool = False
+    valley_day_skip: bool = False   # el día del tramo es valle (nombre histórico, InfluxDB)
     dry_run: bool = False
 
 
 @dataclass
 class DischargeDecision:
-    """Resultado de decide_discharge."""
+    """Resultado de la decisión de descarga (6.3.2)."""
     discharge_blocked: bool
     reason: str = ""
-    energy_end_day1_kwh: float = 0.0
-    deficit_day2_kwh: float = 0.0
+    energy_end_day1_kwh: float = 0.0   # energía prevista al final del tramo con la acción elegida
+    deficit_day2_kwh: float = 0.0      # (histórico) = deficit_kwh de la carga
+    reserve_kwh: float = 0.0           # energía necesaria a las 08:00 (horas caras de mañana)
+    energy_end_free_kwh: float = 0.0   # energía al final del tramo usando la batería libre
+    grid_saving_kwh: float = 0.0       # red que ahorra bloquear frente a dejarla libre (<0: cuesta)
+
+
+@dataclass
+class _Plan:
+    """Cálculo intermedio de decide(); lo usan los one-liners y el resumen."""
+    day: date
+    valley: bool
+    start_h: float
+    end_h: float
+    energy: float
+    e_min: float
+    e_max: float
+    reserve: float         # energía necesaria a las 08:00 para las horas caras de mañana
+    end_free: float
+    end_block: float
+    action: str            # "free" | "block" | "block_need" | "charge"
+    target_kwh: float
+    days: list             # [(fecha, valle, rf, solar_efectiva_kwh)]
+    clamped: bool
+    saving: float          # coste_libre − coste_bloqueada (kWh de red)
 
 
 # ---------------------------------------------------------------------------
@@ -103,24 +170,10 @@ def is_valley_day(d: date, weekend_days: list, holidays: list) -> bool:
     return d.isoformat() in holidays
 
 
-def _solar_effective(forecast: SolarForecast, risk_factor: float,
-                     solar_bias: float = 1.0) -> float:
-    raw = forecast.p10 * risk_factor + forecast.p50 * (1.0 - risk_factor)
-    return raw * solar_bias
-
-
 def reference_date(night_cutoff_hour: int = 8) -> date:
     """
-    Fecha de referencia para el ciclo nocturno.
-
-    Si la hora actual es anterior a night_cutoff_hour, el programa se está
-    ejecutando en la madrugada del día siguiente al que corresponde la decisión,
-    por lo que se retrocede un día.
-
-    Ejemplos (night_cutoff_hour=8):
-      23:55 del jueves  → referencia = jueves  → día1 = viernes  ✓
-      00:30 del viernes → referencia = jueves  → día1 = viernes  ✓
-      10:00 del viernes → referencia = viernes → día1 = sábado   ✓
+    Fecha de referencia nocturna (la usa solcast.get_day1_intervals): antes de
+    night_cutoff_hour se considera que es la noche del día anterior.
     """
     now = datetime.now()
     if now.hour < night_cutoff_hour:
@@ -128,284 +181,288 @@ def reference_date(night_cutoff_hour: int = 8) -> date:
     return now.date()
 
 
-# ---------------------------------------------------------------------------
-# decide_charge
-# ---------------------------------------------------------------------------
+def operating_day(now: datetime, weekend_days: list, holidays: list) -> date:
+    """Día del tramo valle que se decide.
 
-def decide_charge(
-    inp: DecisionInput,
-    dry_run: bool = False,
-    night_cutoff_hour: int = 8,
-    _ref_date: Optional[date] = None,
-) -> ChargeDecision:
+    Se adelanta 10 min para que el ciclo de las 23:55 decida el día siguiente.
+    - antes de las 08:00, o en un día valle → ese mismo día (tramo en curso);
+    - un laborable a partir de las 08:00 → el día siguiente (su noche valle).
     """
-    Decide si cargar la batería desde la red esta noche y hasta qué SOC.
+    t = now + timedelta(minutes=10)
+    d = t.date()
+    if t.hour + t.minute / 60 < NIGHT_END_H or is_valley_day(d, weekend_days, holidays):
+        return d
+    return d + timedelta(days=1)
 
-    Args:
-        inp:               datos de entrada del algoritmo.
-        dry_run:           si True, no modifica el inversor.
-        night_cutoff_hour: hora límite de madrugada (leída de config.yaml).
-        _ref_date:         fecha de referencia; si se pasa, omite reference_date()
-                           (uso exclusivo en tests para evitar dependencia de datetime).
-    """
-    ref      = _ref_date if _ref_date is not None else reference_date(night_cutoff_hour)
-    tomorrow = ref + timedelta(days=1)
 
-    energy_stored = (inp.soc_actual_pct / 100.0) * inp.battery_capacity_kwh
-    energy_min    = (inp.min_soc_pct    / 100.0) * inp.battery_capacity_kwh
+def _rf(inp: DecisionInput, k: int) -> float:
+    return min(1.0, inp.risk_factor + inp.risk_factor_step_per_day * k)
 
-    if is_valley_day(tomorrow, inp.weekend_days, inp.holidays):
-        return ChargeDecision(
-            charge_needed=False,
-            target_soc_pct=0.0,
-            target_kwh=0.0,
-            to_charge_kwh=0.0,
-            solar_effective_kwh=round(_solar_effective(inp.forecast_day1, inp.risk_factor, inp.solar_bias_factor), 2),
-            energy_stored_kwh=round(energy_stored, 2),
-            energy_at_dawn_kwh=round(max(energy_min, energy_stored - inp.night_consumption_kwh), 2),
-            deficit_kwh=0.0,
-            clamped=False,
-            valley_day_skip=True,
-            dry_run=dry_run,
-        )
 
-    solar_effective = _solar_effective(inp.forecast_day1, inp.risk_factor, inp.solar_bias_factor)
-    energy_at_dawn  = max(energy_min, energy_stored - inp.night_consumption_kwh)
-    energy_usable   = max(0.0, energy_at_dawn - energy_min)
-    # Consumo nocturno ya restado en energy_at_dawn → needed_for_day cubre solo 08:00-24:00
-    daytime_consumption = max(0.0, inp.daily_consumption_kwh - inp.night_consumption_kwh)
-    needed_for_day  = max(0.0, daytime_consumption + inp.safety_margin_kwh - solar_effective)
-    deficit         = max(0.0, needed_for_day - energy_usable)
+def _cons_rate(inp: DecisionInput, end_h: float) -> float:
+    """kWh/h de la casa en la franja que acaba a end_h: noche (00–08) o día (08–24)."""
+    if end_h <= NIGHT_END_H:
+        return inp.night_consumption_kwh / NIGHT_END_H
+    return max(0.0, inp.daily_consumption_kwh - inp.night_consumption_kwh) / (24.0 - NIGHT_END_H)
 
-    if deficit == 0.0:
-        return ChargeDecision(
-            charge_needed=False,
-            target_soc_pct=0.0,
-            target_kwh=0.0,
-            to_charge_kwh=0.0,
-            solar_effective_kwh=round(solar_effective, 2),
-            energy_stored_kwh=round(energy_stored, 2),
-            energy_at_dawn_kwh=round(energy_at_dawn, 2),
-            deficit_kwh=0.0,
-            clamped=False,
-            dry_run=dry_run,
-        )
 
-    target_kwh_raw = energy_min + needed_for_day
-    target_soc_raw = (target_kwh_raw / inp.battery_capacity_kwh) * 100.0
-    target_soc     = max(inp.min_soc_pct, min(inp.max_soc_pct, target_soc_raw))
-    clamped        = abs(target_soc - target_soc_raw) > 0.01
-    target_kwh     = (target_soc / 100.0) * inp.battery_capacity_kwh
+def _timeline(inp: DecisionInput, day0: date, start_h: float, horizon: int) -> list:
+    """Franjas de 30 min desde start_h del día 0 hasta el final del horizonte:
+    [(k, hora_fin, solar_efectiva_kwh, consumo_kwh, es_valle)]."""
+    out = []
+    for k in range(horizon):
+        valley_day = is_valley_day(day0 + timedelta(days=k), inp.weekend_days, inp.holidays)
+        rf = _rf(inp, k)
+        pv = {}
+        if k < len(inp.solar_days):
+            for end_h, p10, p50, _p90 in inp.solar_days[k].slots:
+                pv[end_h] = (p10 * rf + p50 * (1.0 - rf)) * inp.solar_bias_factor
+        h = SLOT_H
+        while h <= 24.0 + 1e-9:
+            if k > 0 or h > start_h + 1e-9:
+                out.append((k, h, pv.get(h, 0.0), _cons_rate(inp, h) * SLOT_H,
+                            valley_day or h <= NIGHT_END_H))
+            h += SLOT_H
+    return out
 
-    return ChargeDecision(
-        charge_needed=True,
-        target_soc_pct=round(target_soc, 1),
-        target_kwh=round(target_kwh, 2),
-        to_charge_kwh=round(max(0.0, target_kwh - energy_stored), 2),
-        solar_effective_kwh=round(solar_effective, 2),
-        energy_stored_kwh=round(energy_stored, 2),
-        energy_at_dawn_kwh=round(target_kwh, 2),
-        deficit_kwh=round(deficit, 2),
-        clamped=clamped,
+
+def _simulate(inp, timeline, energy, e_min, e_max, end_h, block: bool) -> tuple:
+    """Simula la batería franja a franja. En el tramo (día 0 hasta end_h) la
+    descarga está libre o bloqueada según `block`; después, los tramos valle se
+    suponen bloqueados (la casa tira de red, la batería solo gana el excedente) y
+    en los no valle la batería cubre la casa. Devuelve (red_en_tramo,
+    red_en_horas_caras, energía_final, vertido_solar). La red de los tramos
+    valle futuros es la misma en los dos escenarios y no se cuenta."""
+    level = max(e_min, energy)
+    grid_tramo = grid_paid = spill = 0.0
+    for k, h, eff, cons, valle in timeline:
+        in_tramo = k == 0 and h <= end_h + 1e-9
+        net = eff - cons
+        if (in_tramo and block) or (not in_tramo and valle):
+            if in_tramo:
+                grid_tramo += max(0.0, -net)
+            level += max(0.0, net)
+        else:
+            level += net
+            if level < e_min:
+                if in_tramo:
+                    grid_tramo += e_min - level
+                else:
+                    grid_paid += e_min - level
+                level = e_min
+        if level > e_max:
+            spill += level - e_max
+            level = e_max
+    return grid_tramo, grid_paid, level, spill
+
+
+def _need_for_day(inp, timeline, e_min, e_max) -> float:
+    """Energía mínima a las 08:00 del día 0 para cubrir sus horas caras
+    (08–24) sin bajar del mínimo, más el margen de seguridad."""
+    need = e_min + inp.safety_margin_kwh
+    for k, h, eff, cons, _ in reversed(timeline):
+        if k == 0 and h > NIGHT_END_H:
+            need = min(e_max, max(e_min, need + cons - eff))
+    return need
+
+
+def _plan(inp: DecisionInput) -> _Plan:
+    now = inp.now or datetime.now()
+    cap = inp.battery_capacity_kwh
+    e_min = inp.min_soc_pct / 100.0 * cap
+    e_max = inp.max_soc_pct / 100.0 * cap
+    energy = inp.soc_actual_pct / 100.0 * cap
+    eta = inp.battery_roundtrip_efficiency
+
+    day0 = operating_day(now, inp.weekend_days, inp.holidays)
+    if inp.solar_days and inp.solar_days[0].day != day0:
+        raise ValueError(f"solar_days empieza en {inp.solar_days[0].day}, se esperaba {day0}")
+    horizon = max(1, len(inp.solar_days))
+    valley0 = is_valley_day(day0, inp.weekend_days, inp.holidays)
+
+    start_h = now.hour + now.minute / 60 if now.date() == day0 else 0.0
+    end_h = 24.0 if valley0 else NIGHT_END_H
+    tl = _timeline(inp, day0, start_h, horizon)
+
+    def cost(block: bool) -> tuple[float, float]:
+        g_tramo, g_paid, final, _ = _simulate(inp, tl, energy, e_min, e_max, end_h, block)
+        # Lo que falte en horas caras se carga antes de red, con pérdidas; la
+        # energía que queda al final vale lo que costaría reponerla.
+        return g_tramo + (g_paid - final) / eta, final
+
+    cost_free, _ = cost(False)
+    cost_block, _ = cost(True)
+    end_free = _simulate(inp, [s for s in tl if s[0] == 0 and s[1] <= end_h + 1e-9],
+                         energy, e_min, e_max, end_h, False)[2]
+    end_block = _simulate(inp, [s for s in tl if s[0] == 0 and s[1] <= end_h + 1e-9],
+                          energy, e_min, e_max, end_h, True)[2]
+
+    # La carga de red solo hace falta para las horas caras de mañana: la noche
+    # siguiente vuelve a haber ventana de carga. Un día valle no las tiene.
+    need = e_min if valley0 else _need_for_day(inp, tl, e_min, e_max)
+    clamped = need >= e_max - 1e-9
+
+    target = 0.0
+    if not valley0 and end_block < need - 1e-9 and start_h < CHARGE_WINDOW_END_H:
+        action = "charge"
+        target = need
+    elif end_free < need - 1e-9:
+        action = "block_need"
+    elif cost_block < cost_free - 1e-9:
+        action = "block"
+    else:
+        action = "free"
+
+    days = []
+    for k in range(horizon):
+        d = day0 + timedelta(days=k)
+        solar = _day_solar(inp, k)
+        days.append((d, is_valley_day(d, inp.weekend_days, inp.holidays),
+                     round(_rf(inp, k), 2), round(solar, 2)))
+
+    return _Plan(day0, valley0, start_h, end_h, energy, e_min, e_max, need,
+                 end_free, end_block, action, target, days, clamped,
+                 round(cost_free - cost_block, 2))
+
+
+def _day_solar(inp: DecisionInput, k: int) -> float:
+    """Solar efectiva del día k completo (también las franjas ya pasadas)."""
+    if k >= len(inp.solar_days):
+        return 0.0
+    rf = _rf(inp, k)
+    return sum((p10 * rf + p50 * (1.0 - rf)) * inp.solar_bias_factor
+               for _, p10, p50, _ in inp.solar_days[k].slots)
+
+
+# ---------------------------------------------------------------------------
+# Decisión
+# ---------------------------------------------------------------------------
+
+def decide(inp: DecisionInput, dry_run: bool = False) -> tuple[ChargeDecision, DischargeDecision]:
+    """Decide carga (6.3.1) y descarga (6.3.2) para el tramo valle en curso o siguiente."""
+    p = _plan(inp)
+    cap = inp.battery_capacity_kwh
+    charge = p.action == "charge"
+    if charge:
+        end = p.target_kwh
+    elif p.action == "free":
+        end = p.end_free
+    else:
+        end = p.end_block
+
+    reasons = {
+        "free": "usar la batería ahora no cuesta red: el sol la repone",
+        "block": "lo que se gaste ahora habría que reponerlo de red con pérdidas",
+        "block_need": "usándola no llegaría a cubrir las horas caras de mañana",
+        "charge": "ni bloqueándola cubre las horas caras de mañana — cargar de red",
+    }
+    cd = ChargeDecision(
+        charge_needed=charge,
+        target_soc_pct=round(p.target_kwh / cap * 100.0, 1) if charge else 0.0,
+        target_kwh=round(p.target_kwh, 2) if charge else 0.0,
+        to_charge_kwh=round(max(0.0, p.target_kwh - p.energy), 2) if charge else 0.0,
+        solar_effective_kwh=p.days[0][3],
+        energy_stored_kwh=round(p.energy, 2),
+        energy_at_dawn_kwh=round(end, 2),
+        deficit_kwh=round(max(0.0, p.reserve - p.end_block), 2),
+        clamped=p.clamped,
+        valley_day_skip=p.valley,
         dry_run=dry_run,
     )
-
-
-# ---------------------------------------------------------------------------
-# decide_discharge
-# ---------------------------------------------------------------------------
-
-def decide_discharge(
-    inp: DecisionInput,
-    night_cutoff_hour: int = 8,
-    _ref_date: Optional[date] = None,
-) -> DischargeDecision:
-    """
-    Decide si bloquear la descarga de la batería mañana (día 1).
-
-    Args:
-        inp:               datos de entrada del algoritmo.
-        night_cutoff_hour: hora límite de madrugada (leída de config.yaml).
-        _ref_date:         fecha de referencia; si se pasa, omite reference_date()
-                           (uso exclusivo en tests).
-    """
-    ref      = _ref_date if _ref_date is not None else reference_date(night_cutoff_hour)
-    tomorrow = ref + timedelta(days=1)
-
-    if not is_valley_day(tomorrow, inp.weekend_days, inp.holidays):
-        return DischargeDecision(
-            discharge_blocked=False,
-            reason="mañana es día laborable — descarga libre",
-        )
-
-    energy_stored   = (inp.soc_actual_pct / 100.0) * inp.battery_capacity_kwh
-    energy_min      = (inp.min_soc_pct    / 100.0) * inp.battery_capacity_kwh
-
-    solar_day1  = _solar_effective(inp.forecast_day1, inp.risk_factor, inp.solar_bias_factor)
-    solar_day2  = _solar_effective(inp.forecast_day2, inp.risk_factor, inp.solar_bias_factor)
-    needed_day2 = max(0.0, inp.daily_consumption_kwh + inp.safety_margin_kwh - solar_day2)
-
-    # Criterio de decisión: escenario sin bloqueo (conservador)
-    energy_end_no_block    = max(energy_min, energy_stored + solar_day1 - inp.daily_consumption_kwh)
-    energy_usable_no_block = max(0.0, energy_end_no_block - energy_min)
-    deficit_no_block       = max(0.0, needed_day2 - energy_usable_no_block)
-
-    if deficit_no_block == 0.0:
-        return DischargeDecision(
-            discharge_blocked=False,
-            reason="solar de 2 días suficiente — descarga libre",
-            energy_end_day1_kwh=round(energy_end_no_block, 2),
-            deficit_day2_kwh=0.0,
-        )
-
-    # Con bloqueo el consumo nocturno (00:01–07:59) pasa a la red → batería retiene night_consumption_kwh más
-    energy_end_day1    = max(energy_min, energy_stored + solar_day1 - (inp.daily_consumption_kwh - inp.night_consumption_kwh))
-    energy_usable_day2 = max(0.0, energy_end_day1 - energy_min)
-    deficit_day2       = max(0.0, needed_day2 - energy_usable_day2)
-
-    return DischargeDecision(
-        discharge_blocked=True,
-        reason=f"déficit día 2 = {round(deficit_no_block, 2)} kWh sin bloqueo — reservar batería",
-        energy_end_day1_kwh=round(energy_end_day1, 2),
-        deficit_day2_kwh=round(deficit_day2, 2),
+    dd = DischargeDecision(
+        # Cargando, la ventana de 6.3.1 ya impide descargar en el valle.
+        discharge_blocked=p.action in ("block", "block_need"),
+        reason=reasons[p.action],
+        energy_end_day1_kwh=round(end, 2),
+        deficit_day2_kwh=cd.deficit_kwh,
+        reserve_kwh=round(p.reserve, 2),
+        energy_end_free_kwh=round(p.end_free, 2),
+        grid_saving_kwh=p.saving,
     )
+    return cd, dd
 
 
 # ---------------------------------------------------------------------------
-# Resumen para el log
+# Log
 # ---------------------------------------------------------------------------
 
-def charge_summary(
-    inp: DecisionInput,
-    result: ChargeDecision,
-    night_cutoff_hour: int = 8,
-    _ref_date: Optional[date] = None,
-) -> str:
-    """Resumen legible de decide_charge para el log."""
-    dias     = ["lunes","martes","miércoles","jueves","viernes","sábado","domingo"]
-    ref      = _ref_date if _ref_date is not None else reference_date(night_cutoff_hour)
-    tomorrow = ref + timedelta(days=1)
-    dia_es   = dias[tomorrow.weekday()]
+_DIAS = ["lun", "mar", "mié", "jue", "vie", "sáb", "dom"]
 
+
+def _pct_kwh(kwh: float, capacity_kwh: float) -> str:
+    """Energía como «% de batería (kWh)», p.ej. «66% (14.8 kWh)»."""
+    return f"{round(kwh / capacity_kwh * 100)}% ({round(kwh, 2)} kWh)"
+
+
+def _tramo(p: _Plan) -> str:
+    d = f"{_DIAS[p.day.weekday()]} {p.day.strftime('%d/%m')}"
+    return f"valle {d}" if p.valley else f"noche {d}"
+
+
+def _horizonte(p: _Plan) -> str:
+    a, b = p.days[0][0], p.days[-1][0]
+    return f"horizonte {len(p.days)} días ({_DIAS[a.weekday()]}–{_DIAS[b.weekday()]})"
+
+
+def decision_summary(inp: DecisionInput, charge: ChargeDecision,
+                     discharge: DischargeDecision) -> str:
+    """Resumen detallado para el log (DEBUG)."""
+    p = _plan(inp)
+    cap = inp.battery_capacity_kwh
     lines = [
-        "=== Decisión de carga ===",
-        f"  Día 1 (mañana {dia_es} {tomorrow.strftime('%d/%m')})",
-        f"  Producción solar p10/p50/p90   : {inp.forecast_day1.p10}/{inp.forecast_day1.p50}/{inp.forecast_day1.p90} kWh",
-        f"  Solar efectiva (risk={inp.risk_factor}) : {result.solar_effective_kwh} kWh",
-        f"  Energía actual en batería      : {result.energy_stored_kwh} kWh  (SOC {inp.soc_actual_pct}%)",
-        f"  Mínimo SOC configurado         : {inp.min_soc_pct}% ({round((inp.min_soc_pct/100)*inp.battery_capacity_kwh,2)} kWh)",
-        f"  Consumo nocturno valle         : {inp.night_consumption_kwh} kWh",
-        f"  Energía estimada al amanecer   : {result.energy_at_dawn_kwh} kWh",
-        f"  Consumo diario + margen        : {inp.daily_consumption_kwh} + {inp.safety_margin_kwh} kWh",
-        f"  Déficit esperado               : {result.deficit_kwh} kWh",
+        "=== Decisión de carga/descarga ===",
+        f"  Tramo                          : {_tramo(p)} {p.start_h:05.2f}h → {p.end_h:05.2f}h",
+        f"  Energía actual                 : {_pct_kwh(p.energy, cap)}",
+        f"  Consumo noche / día            : {inp.night_consumption_kwh} / "
+        f"{round(inp.daily_consumption_kwh - inp.night_consumption_kwh, 2)} kWh",
     ]
-    if result.valley_day_skip:
-        lines.append(f"  → NO cargar (mañana {dia_es} {tomorrow.strftime('%d/%m')} es valle todo el día)")
-    elif result.charge_needed:
-        lines.append(f"  → CARGAR de red: SOC objetivo = {result.target_soc_pct}% ({result.target_kwh} kWh)")
-        lines.append(f"    Carga desde red              : {result.to_charge_kwh} kWh")
-        if result.clamped:
-            lines.append(f"    (limitado por min={inp.min_soc_pct}% / max={inp.max_soc_pct}%)")
-    else:
-        lines.append("  → NO cargar de red (batería suficiente)")
-    if result.dry_run:
+    for d, v, rf, solar in p.days:
+        lines.append(f"  {_DIAS[d.weekday()]} {d.strftime('%d/%m')} {'valle  ' if v else 'laboral'}"
+                     f"         : rf {rf} · solar efectiva {solar} kWh")
+    lines += [
+        f"  Necesario a las 08:00          : {_pct_kwh(p.reserve, cap)}"
+        + (" (tope)" if p.clamped else ""),
+        f"  Fin del tramo libre / bloqueada: {_pct_kwh(p.end_free, cap)} / {_pct_kwh(p.end_block, cap)}",
+        f"  Red que ahorra bloquear        : {p.saving} kWh (rendimiento {inp.battery_roundtrip_efficiency})",
+        f"  → {discharge.reason}",
+    ]
+    if charge.charge_needed:
+        lines.append(f"  → CARGAR de red hasta SOC {charge.target_soc_pct}% (+{charge.to_charge_kwh} kWh)")
+    if charge.dry_run:
         lines.append("  [DRY RUN — no se modificará el inversor]")
     return "\n".join(lines)
 
 
-def discharge_summary(
-    inp: DecisionInput,
-    result: DischargeDecision,
-    night_cutoff_hour: int = 8,
-    _ref_date: Optional[date] = None,
-) -> str:
-    """Resumen legible de decide_discharge para el log."""
-    dias     = ["lunes","martes","miércoles","jueves","viernes","sábado","domingo"]
-    ref      = _ref_date if _ref_date is not None else reference_date(night_cutoff_hour)
-    tomorrow = ref + timedelta(days=1)
-    day2     = tomorrow + timedelta(days=1)
-    dia1_es  = dias[tomorrow.weekday()]
-    dia2_es  = dias[day2.weekday()]
+def charge_oneliner(inp: DecisionInput, result: ChargeDecision) -> str:
+    p = _plan(inp)
+    cap = inp.battery_capacity_kwh
+    soc = f"SOC {inp.soc_actual_pct:g}% ({round(inp.soc_actual_pct * cap / 100, 1)} kWh)"
+    fin = "fin valle" if p.valley else "alba"
+    solar = f"solar efectiva {_pct_kwh(result.solar_effective_kwh, cap)}"
 
-    lines = [
-        "=== Decisión de descarga ===",
-        f"  Día 1: {dia1_es} {tomorrow.strftime('%d/%m')} | Día 2: {dia2_es} {day2.strftime('%d/%m')}",
-        f"  Solar efectiva día 2           : {round(_solar_effective(inp.forecast_day2, inp.risk_factor, inp.solar_bias_factor), 2)} kWh",
-        f"  Energía estimada fin día 1     : {result.energy_end_day1_kwh} kWh",
-        f"  Déficit día 2                  : {result.deficit_day2_kwh} kWh",
-    ]
-    if result.discharge_blocked:
-        lines.append("  → BLOQUEAR descarga mañana (6.3.2: 00:01–07:59)")
+    if result.charge_needed:
+        return (
+            f"[CARGA] SÍ → SOC {result.target_soc_pct}% · "
+            f"+{result.to_charge_kwh} kWh desde red · {_tramo(p)} · "
+            f"{soc} → {fin} {_pct_kwh(result.energy_at_dawn_kwh, cap)} · "
+            f"{solar} · déficit {_pct_kwh(result.deficit_kwh, cap)}"
+        )
+    motivo = "día valle" if p.valley else "batería suficiente"
+    return (
+        f"[CARGA] NO · {motivo} · {_tramo(p)} · "
+        f"{soc} → {fin} {_pct_kwh(result.energy_at_dawn_kwh, cap)} · {solar}"
+    )
+
+
+def discharge_oneliner(inp: DecisionInput, result: DischargeDecision) -> str:
+    p = _plan(inp)
+    estado = "BLOQUEADA" if result.discharge_blocked else "LIBRE"
+    if p.action == "block_need":
+        detalle = "usándola no cubriría las horas caras de mañana"
+    elif p.action == "charge":
+        detalle = "la carga de 6.3.1 ya la retiene en el valle"
+    elif result.discharge_blocked:
+        detalle = f"bloquear ahorra {result.grid_saving_kwh} kWh de red"
     else:
-        lines.append("  → Descarga libre mañana")
-    lines.append(f"  Motivo: {result.reason}")
-    return "\n".join(lines)
-
-
-# ---------------------------------------------------------------------------
-# One-liners para el log de producción (INFO level)
-# ---------------------------------------------------------------------------
-
-def _pct_kwh(kwh: float, capacity_kwh: float) -> str:
-    """Energía como «% de batería (kWh)», p.ej. «66% (14.8 kWh)»."""
-    return f"{round(kwh / capacity_kwh * 100)}% ({kwh} kWh)"
-
-
-def charge_oneliner(
-    inp: DecisionInput,
-    result: ChargeDecision,
-    night_cutoff_hour: int = 8,
-    _ref_date: Optional[date] = None,
-) -> str:
-    dias = ["lun", "mar", "mié", "jue", "vie", "sáb", "dom"]
-    ref      = _ref_date if _ref_date is not None else reference_date(night_cutoff_hour)
-    tomorrow = ref + timedelta(days=1)
-    dia_es   = dias[tomorrow.weekday()]
-    cap      = inp.battery_capacity_kwh
-    soc      = f"SOC {inp.soc_actual_pct:g}% ({round(inp.soc_actual_pct * cap / 100, 1)} kWh)"
-    solar    = f"solar efectiva {_pct_kwh(result.solar_effective_kwh, cap)}"
-
-    if result.valley_day_skip:
-        return (
-            f"[CARGA] NO · valle {dia_es} {tomorrow.strftime('%d/%m')} · "
-            f"{soc} · {solar} "
-            f"(p10/p50 {inp.forecast_day1.p10}/{inp.forecast_day1.p50} kWh)"
-        )
-    if not result.charge_needed:
-        return (
-            f"[CARGA] NO · solar suficiente · "
-            f"{soc} → alba {_pct_kwh(result.energy_at_dawn_kwh, cap)} · "
-            f"{solar} · déficit {_pct_kwh(0, cap)}"
-        )
-    return (
-        f"[CARGA] SÍ → SOC {result.target_soc_pct}% · "
-        f"+{result.to_charge_kwh} kWh desde red · "
-        f"{soc} → alba {_pct_kwh(result.energy_at_dawn_kwh, cap)} · "
-        f"{solar} · déficit {_pct_kwh(result.deficit_kwh, cap)}"
-    )
-
-
-def discharge_oneliner(
-    inp: DecisionInput,
-    result: DischargeDecision,
-    night_cutoff_hour: int = 8,
-    _ref_date: Optional[date] = None,
-) -> str:
-    dias = ["lun", "mar", "mié", "jue", "vie", "sáb", "dom"]
-    ref      = _ref_date if _ref_date is not None else reference_date(night_cutoff_hour)
-    day2     = ref + timedelta(days=2)
-
-    if not result.discharge_blocked:
-        if "laborable" in result.reason:
-            return "[DESCARGA] LIBRE · mañana es laborable"
-        solar_day2 = round(_solar_effective(inp.forecast_day2, inp.risk_factor, inp.solar_bias_factor), 2)
-        return (
-            f"[DESCARGA] LIBRE · "
-            f"solar {dias[day2.weekday()]} {solar_day2} kWh · "
-            f"déficit 0 kWh · energía fin día1 {result.energy_end_day1_kwh} kWh"
-        )
-    return (
-        f"[DESCARGA] BLOQUEADA · "
-        f"déficit día2 {result.deficit_day2_kwh} kWh · "
-        f"energía fin día1 {result.energy_end_day1_kwh} kWh"
-    )
+        detalle = f"usarla ahorra {round(-result.grid_saving_kwh, 2)} kWh de red"
+    return f"[DESCARGA] {estado} · {_tramo(p)} · {detalle} · {_horizonte(p)}"

@@ -111,6 +111,26 @@ def _register_jobs(scheduler: BlockingScheduler, cfg: AppConfig, timezone: str) 
             f"reconfigura el inversor solo si la decisión cambia"
         )
 
+    # Re-evaluaciones solo en días valle (v2.0): el job corre todos los días y
+    # sale sin hacer nada si hoy no es valle — así un festivo añadido en
+    # caliente cuenta sin reprogramar nada.
+    for i, recheck_at in enumerate(cfg.tariff.schedule_recheck_valley_at, start=1):
+        rh, rm = recheck_at.split(":")
+        scheduler.add_job(
+            func=_run_recheck_valley_job,
+            trigger=CronTrigger(hour=int(rh), minute=int(rm), timezone=timezone),
+            args=[cfg],
+            id=f"charge_recheck_valley_{i}",
+            name=f"Re-evaluación de la decisión en días valle ({recheck_at})",
+            misfire_grace_time=300,
+            replace_existing=True,
+        )
+    if cfg.tariff.schedule_recheck_valley_at:
+        logger.info(
+            f"Re-evaluación en días valle programada a las "
+            f"{', '.join(cfg.tariff.schedule_recheck_valley_at)} ({timezone})"
+        )
+
     # Backfill diario de producción histórica: a las 00:30 rellena el día que
     # acaba de terminar, de modo que "ayer" esté disponible en el gráfico durante
     # todo el día sin esperar al ciclo de las 23:45.
@@ -274,6 +294,17 @@ def _run_recheck_job(cfg: AppConfig) -> None:
             logger.error("Scheduler: la re-evaluación terminó con errores")
     except Exception as e:
         logger.exception(f"Scheduler: error inesperado en la re-evaluación: {e}")
+
+
+def _run_recheck_valley_job(cfg: AppConfig) -> None:
+    """Re-evaluación de schedule_recheck_valley_at: solo si hoy es día valle."""
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    today = datetime.now(ZoneInfo(cfg.system.timezone)).date()
+    if not cfg.tariff.is_valley_day(today):
+        logger.info("Scheduler: hoy no es día valle — se omite la re-evaluación de días valle")
+        return
+    _run_recheck_job(cfg)
 
 
 def _run_backfill_job(cfg: AppConfig) -> None:

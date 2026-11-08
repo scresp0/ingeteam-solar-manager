@@ -257,6 +257,7 @@ def _render_config_change(log: str) -> str:
 _DETAIL_LABELS = [
     (re.compile(r'^(→ )?SOC (?=[\d.])'),         r'\1SOC: '),
     (re.compile(r'→ alba (?=[\d.])'),            '→ Alba: '),
+    (re.compile(r'→ fin valle (?=[\d.])'),       '→ Fin Valle: '),
     (re.compile(r'^solar efectiva (?=[\d.])'),   'Solar Efectiva: '),
     (re.compile(r'^déficit día2 (?=[-\d.])'),    'Déficit Día2: '),
     (re.compile(r'^déficit (?=[-\d.])'),         'Déficit: '),
