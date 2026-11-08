@@ -117,6 +117,35 @@ def _parse_decision(log: str) -> tuple:
             rf_value, rf_dynamic, bias_value, bias_dynamic, dawn_soc)
 
 
+_DIAS = ["lun", "mar", "mié", "jue", "vie", "sáb", "dom"]
+
+
+def _parse_forecast_context(log: str) -> tuple:
+    """
+    Extrae del log (tramo, día_siguiente, p50_día_siguiente) para el resumen del email.
+
+    - tramo: «valle dom 08/11» / «noche lun 09/11» del one-liner [CARGA]. Es el día al que
+      se refiere la «solar efectiva» (v2.0): no siempre es mañana — en un día valle es el
+      resto de hoy, y de noche vale 0.
+    - día siguiente: «Previsión Solcast día 2 (YYYY-MM-DD)» de `solcast.get_solar_days`,
+      que arranca en el día del tramo, así que el día 2 es siempre el siguiente al tramo.
+      Se devuelve como «lun 09/11» junto con su p50 crudo de Solcast.
+    Cualquier dato ausente → None.
+    """
+    tramo = next_label = next_p50 = None
+    for line in log.splitlines():
+        if '[CARGA]' in line:
+            m = re.search(r'· ((?:valle|noche) \S+ \d{2}/\d{2}) ·', line)
+            if m:
+                tramo = m.group(1)
+        m = re.search(r'Previsión Solcast día 2 \((\d{4}-\d{2}-\d{2})\):.*p50=([\d.]+)', line)
+        if m:
+            d = datetime.strptime(m.group(1), "%Y-%m-%d")
+            next_label = f"{_DIAS[d.weekday()]} {d.strftime('%d/%m')}"
+            next_p50 = float(m.group(2))
+    return tramo, next_label, next_p50
+
+
 _DECISION_STYLES = {
     'charge':    ('#2980b9', '#ebf5fb', 'CARGA'),
     'no-charge': ('#27ae60', '#f0fff4', 'NO CARGA'),
@@ -382,8 +411,12 @@ def _build_html(
     if soc is not None:
         bar_color = _C["ok"] if soc >= 60 else (_C["warn"] if soc >= 35 else _C["err"])
         rows += _kv_row("SOC batería", f"{soc:.0f}%", bar_color)
+    tramo, next_label, next_p50 = _parse_forecast_context(log_content)
     if forecast is not None:
-        rows += _kv_row("Solar efectiva mañana", f"{forecast:.1f} kWh")
+        label = f"Solar efectiva ({tramo})" if tramo else "Solar efectiva"
+        rows += _kv_row(label, f"{forecast:.1f} kWh")
+    if next_p50 is not None:
+        rows += _kv_row(f"Previsión Solcast {next_label} (p50)", f"{next_p50:.1f} kWh")
     if night_kwh is not None:
         source_badge = (
             f'<span style="background:#e8f4fd;color:#2980b9;font-size:10px;'

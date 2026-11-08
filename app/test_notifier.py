@@ -34,7 +34,7 @@ from app.decision import (
 from app.version import VERSION
 from app.notifier import (
     _build_html, _build_plain, _extract_config_change, _extract_decision_lines, _label_detail,
-    _parse_decision, _render_config_change, _render_decision_cards,
+    _parse_decision, _parse_forecast_context, _render_config_change, _render_decision_cards,
 )
 
 passed = failed = 0
@@ -92,6 +92,12 @@ def log_de_ciclo(soc=40.0, p10=6.0, p50=10.0, ref=date(2026, 8, 20),
             _linea("Risk factor: 0.7 (config — menos de 14 días en InfluxDB)"),
             _linea("Factor de calibración solar: 1.0 (config — menos de 14 días en InfluxDB)"),
         ]
+    # Mismo formato que solcast.get_solar_days: el día 1 es el del tramo.
+    for k, ds in enumerate(inp.solar_days[:2], start=1):
+        t = ds.totals()
+        lineas.append(_linea(f"Previsión Solcast día {k} ({ds.day}): "
+                             f"p10={t.p10} p50={t.p50} p90={t.p90} kWh ({len(ds.slots)} intervalos)",
+                             logger="app.solcast"))
     lineas += [
         _linea(f"[ANTES] Carga (6.3.1): {antes[0]} | Descarga (6.3.2): {antes[1]}"),
         _linea(charge_oneliner(inp, carga)),
@@ -256,6 +262,20 @@ def test_html_completo():
           "SOC esperado al alba" in html and f"{alba}%<span" in html, alba)
     check("la fila del alba va justo tras el consumo nocturno",
           html.index("Consumo nocturno") < html.index("SOC esperado al alba") < html.index("Risk factor"))
+    # La solar efectiva es la del día del tramo (v2.0), no necesariamente «mañana».
+    check("fila de solar efectiva con su tramo", "Solar efectiva (noche vie 21/08)" in html)
+    check("ya no dice «mañana» en la solar efectiva", "Solar efectiva mañana" not in html)
+    check("fila con la previsión del día siguiente al tramo",
+          "Previsión Solcast sáb 22/08 (p50)" in html)
+
+    # Sábado 23:55 → el tramo es el domingo entero (día valle) y el día
+    # siguiente, el lunes.
+    log_dom, _, _ = log_de_ciclo(ref=date(2026, 8, 22))
+    tramo, sig, p50 = _parse_forecast_context(log_dom)
+    check("día valle: tramo = el domingo", tramo == "valle dom 23/08", tramo)
+    check("día valle: día siguiente = lunes", (sig, p50) == ("lun 24/08", 10.0), (sig, p50))
+    check("log vacío → contexto vacío", _parse_forecast_context("") == (None, None, None))
+
     # El HTML es un RESUMEN por diseño: el log íntegro solo viaja en la parte de
     # texto plano del multipart, no en el cuerpo HTML.
     check("el HTML no arrastra el log crudo", "23:55:01,123" not in html)
