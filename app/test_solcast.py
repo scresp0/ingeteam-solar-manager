@@ -167,7 +167,7 @@ def main():
             got = "SolcastError"
         check("forecast_hours=24 → sin fallback a caducada", got, "SolcastError")
 
-        # ── get_solar_days: franjas por día del horizonte (v2.0) ────────────
+        # ── get_solar_days: franjas por día del horizonte (v2.00) ────────────
         print("=== get_solar_days ===")
         from datetime import date as _date, timezone as _tz
         def _franjas(desde_utc, horas):

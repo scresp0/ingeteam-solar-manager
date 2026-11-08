@@ -78,7 +78,7 @@ tariff:
 
   # Re-evaluaciones que solo se ejecutan si HOY es día valle (fin de semana o
   # festivo): revisan con la previsión actualizada si conviene seguir usando la
-  # batería o bloquearla durante el resto del día (v2.0). Vacío = desactivado.
+  # batería o bloquearla durante el resto del día (v2.00). Vacío = desactivado.
   schedule_recheck_valley_at: "16:00"
 
   # Hora límite de "madrugada" (0-12).
@@ -139,7 +139,7 @@ charging:
   # quedarse clavado en una media anual que no representa a ningún mes.
   daily_consumption_window_days: 30
   daily_consumption_min_days_in_window: 14
-  # v2.0 — decisión sobre varios días.
+  # v2.00 — decisión sobre varios días.
   horizon_days: 4                     # días que mira la decisión, el del tramo valle incluido
   risk_factor_step_per_day: 0.15      # pesimismo extra por día de distancia (tope rf = 1 → p10)
   battery_roundtrip_efficiency: 0.9   # red → batería → casa: lo que haya que reponer de red cuesta ÷ esto

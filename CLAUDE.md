@@ -23,7 +23,7 @@ antes de escribir una sola línea.
 Sistema automatizado de gestión de carga de baterías fotovoltaicas domésticas.
 En cada tramo valle (00:00–08:00 de un laborable, o el día entero si es valle) decide si
 usar la batería, bloquear su descarga o cargarla desde la red, según el SOC actual y la
-previsión solar de varios días (v2.0).
+previsión solar de varios días (v2.00).
 
 **Objetivos por orden de prioridad:**
 1. Minimizar consumo de energía de red
@@ -47,10 +47,10 @@ previsión solar de varios días (v2.0).
 ## Estructura de módulos
 ```
 app/
-├── version.py       # fuente de verdad del número de versión — editar solo aquí
+├── version.py       # fuente de verdad del número de versión — editar solo aquí (formato MAYOR.MM: v2.02, no v2.2)
 ├── main.py          # orquestación del ciclo nocturno (run + run_recheck)
 ├── scheduler.py     # APScheduler — lanza run a las 23:55 y run_recheck en cada schedule_recheck_at (02:30) y schedule_recheck_valley_at (16:00, solo días valle); backup_watch cada hora; reschedule() reprograma tras recargar config
-├── decision.py      # algoritmo decide (v2.0): tramo valle, horizonte de varios días
+├── decision.py      # algoritmo decide (v2.00): tramo valle, horizonte de varios días
 ├── solcast.py       # cliente Solcast API
 ├── inverter.py      # lector MODBUS TCP
 ├── automation.py    # Playwright — lee y configura web del inversor (6.3.1/6.3.2)
@@ -250,7 +250,7 @@ Tres parámetros se calculan automáticamente a partir del histórico almacenado
 
 Los cuatro parámetros se registran en el log (`INFO`); los tres primeros aparecen además en el email con badge **dinámico**/**config** (el consumo diario aún no tiene badge en el email).
 
-## Lógica de decisión (v2.0 — detalle y fórmulas en ARCHITECTURE §3.1)
+## Lógica de decisión (v2.00 — detalle y fórmulas en ARCHITECTURE §3.1)
 
 Una sola función, `decision.decide(inp) → (ChargeDecision, DischargeDecision)`, que decide el **tramo valle** en curso o siguiente (`operating_day`: se adelanta 10 min; antes de las 08:00 o en día valle → ese día; laborable desde las 08:00 → el siguiente). Tramo = hasta las 08:00 si el día es laborable, hasta las 24:00 si es valle. Sustituye a `decide_charge`/`decide_discharge` (v1.x), que solo miraban «mañana/pasado» y fallaron el 2026-11-08: a las 16:00 de un domingo «mañana» pasaba a ser el lunes y liberaron la batería sin mirar que lunes y martes venían malos.
 
@@ -273,7 +273,7 @@ coste = red_en_tramo + (red_en_horas_caras_futuras − energía_final) / battery
 - `battery_roundtrip_efficiency` (0.9) es un supuesto: medirlo con `battery_charge_kwh`/`battery_discharge_kwh` de `solar_media_hora`.
 
 ### Re-evaluación de la decisión (`run_recheck`)
-Un job por hora de `tariff.schedule_recheck_at` (producción: `"02:30"`) y otro por hora de `tariff.schedule_recheck_valley_at` (producción: `"16:00"`, v2.0), que **solo se ejecuta si hoy es día valle** (`scheduler._run_recheck_valley_job` comprueba el día al dispararse). Ambos campos aceptan string con comas, lista YAML o una hora; vacío = desactivado; formato inválido **rechaza el arranque**.
+Un job por hora de `tariff.schedule_recheck_at` (producción: `"02:30"`) y otro por hora de `tariff.schedule_recheck_valley_at` (producción: `"16:00"`, v2.00), que **solo se ejecuta si hoy es día valle** (`scheduler._run_recheck_valley_job` comprueba el día al dispararse). Ambos campos aceptan string con comas, lista YAML o una hora; vacío = desactivado; formato inválido **rechaza el arranque**.
 - 02:30: capta el consumo nocturno real; el tramo es el mismo que el de las 23:55, todavía con ventana de carga.
 - 16:00 en día valle: revisa el resto del día con el SOC tras el sol y la previsión actualizada. En un laborable no aporta (decidiría la noche siguiente sin descontar la tarde) y no se ejecuta.
 - Solo reconfigura si `charge_active`, `charge_soc_pct` o `discharge_blocked` difieren; email solo si hubo cambios (`notifier.discard()` si no).
