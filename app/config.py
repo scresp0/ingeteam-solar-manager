@@ -26,7 +26,7 @@ class SolcastConfig(BaseModel):
     resource_id: str
     base_url: str = "https://api.solcast.com.au"
     forecast_hours: int = 120   # v2.0: cubre horizon_days (4) + 1
-    cache_ttl_hours: int = 4   # horas de validez de la caché local
+    cache_ttl_hours: int = 6   # horas de validez de la caché local
 
 
 class InverterConfig(BaseModel):
