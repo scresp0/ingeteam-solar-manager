@@ -32,7 +32,7 @@ LOGS_DIR = Path("/app/logs")
 STATUS_FILE = "backup_status.json"
 LAST_OK_FILE = "backup_last_ok"
 
-CHECK_INTERVAL_MIN = 5
+CHECK_INTERVAL_MIN = 60     # v1.106: era 5; con un umbral de 26 h, una hora sobra
 MAX_AGE_H = 26          # backup diario a las 23:57 + margen
 STALE_REALERT_H = 24
 
