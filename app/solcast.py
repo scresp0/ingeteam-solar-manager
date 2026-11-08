@@ -259,7 +259,11 @@ def _fetch_forecasts(cfg: SolcastConfig) -> dict:
             timeout=30,
         )
         response.raise_for_status()
-        return response.json()
+        raw = response.json()
+        # INFO a propósito: es la única forma de contar en el log las llamadas que
+        # gastan cuota (el plan gratuito permite 10/día, reinicio a las 00:00 UTC).
+        logger.info("Solcast: previsión descargada de la API")
+        return raw
     except requests.exceptions.HTTPError as e:
         status = e.response.status_code if e.response is not None else 0
         if status == 401:
@@ -267,7 +271,11 @@ def _fetch_forecasts(cfg: SolcastConfig) -> dict:
         if status == 404:
             raise SolcastError(f"Resource ID no encontrado en Solcast (404): {cfg.resource_id}") from e
         if status == 429:
-            raise SolcastError("Límite de llamadas a la API de Solcast alcanzado (429)") from e
+            # El cuerpo distingue «límite diario superado» de «servidor ocupado».
+            body = (e.response.text or "").strip().replace("\n", " ")[:200]
+            raise SolcastError(
+                f"Límite de llamadas a la API de Solcast alcanzado (429): {body or 'sin cuerpo'}"
+            ) from e
         raise SolcastError(f"Error HTTP {status} al llamar a Solcast: {e}") from e
     except requests.exceptions.ConnectionError as e:
         raise SolcastError(f"No se pudo conectar con la API de Solcast: {e}") from e

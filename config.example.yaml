@@ -12,7 +12,7 @@ solcast:
   resource_id: "REQUERIDO"
   base_url: "https://api.solcast.com.au"
   forecast_hours: 120   # debe cubrir charging.horizon_days + 1 días
-  cache_ttl_hours: 4    # horas de validez de la caché local de Solcast
+  cache_ttl_hours: 6    # horas de validez de la caché local de Solcast
 
 # -----------------------------------------------------------------------------
 # Inversor Ingeteam INGECON SUN STORAGE 1PLAY TL-M
