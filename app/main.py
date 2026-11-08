@@ -687,6 +687,55 @@ def _house_consumption_for_slot(
     return w * persistence_kwh + (1 - w) * profile_kwh
 
 
+def _future_intervals(intervals: list[dict], tz, now) -> list[tuple]:
+    """Franjas de Solcast que aún no han terminado: [(fin_local, pv_estimate)]."""
+    from datetime import datetime
+    parsed: list[tuple] = []
+    for it in intervals:
+        try:
+            end_str = it["period_end"].rstrip("Z").split(".")[0] + "+00:00"
+            end_local = datetime.fromisoformat(end_str).astimezone(tz)
+        except (KeyError, ValueError):
+            continue
+        if end_local <= now:
+            continue
+        parsed.append((end_local, it.get("pv_estimate", 0.0)))
+    return parsed
+
+
+def _charge_current_tick_needed(cfg: AppConfig, now) -> bool:
+    """¿Puede este tick del controlador hacer algo? (v1.106)
+
+    Fuera de estas dos ventanas `_compute_target_charge_current` devuelve siempre
+    IDLE (no toca la corriente), así que el tick ni siquiera lee MODBUS:
+    - **valle (00:00–08:00):** solo si el ciclo nocturno programó carga desde red
+      (`charge_needed`), que es lo que activa VALLE / BALANCE-en-valle;
+    - **resto del día:** desde el inicio de la primera franja de Solcast con
+      producción (`pv_estimate > 0`) hasta el fin de la última. Es un superconjunto
+      de SOLAR (`hour < solar_end`, que usa producción calibrada > 0.02 kWh).
+
+    Fail-open: si el forecast de hoy no está disponible o viene vacío, se ejecuta
+    el tick como antes de v1.106 (el controlador ya tiene su propio fallback).
+    """
+    from datetime import timedelta
+    from zoneinfo import ZoneInfo
+    hour = now.hour + now.minute / 60.0
+    if hour < _VALLE_END_HOUR:
+        state = _load_schedule_state()
+        return state is not None and state.charge_needed
+    try:
+        intervals = get_today_intervals(cfg.solcast, cfg.system.timezone)
+    except SolcastError:
+        return True
+    if not intervals:
+        return True
+    ends = [end for end, pv in _future_intervals(intervals, ZoneInfo(cfg.system.timezone), now)
+            if pv > 0]
+    if not ends:
+        return False                       # ya no queda producción hoy
+    return min(ends) - timedelta(minutes=30) <= now   # antes del amanecer → False
+
+
 def _solar_surplus_window(cfg: AppConfig, now) -> SolarWindow | None:
     """Construye el perfil de excedente solar restante de HOY por franjas de 30 min.
 
@@ -734,16 +783,7 @@ def _solar_surplus_window(cfg: AppConfig, now) -> SolarWindow | None:
         return None
 
     tz = ZoneInfo(cfg.system.timezone)
-    parsed: list[tuple] = []
-    for it in intervals:
-        try:
-            end_str = it["period_end"].rstrip("Z").split(".")[0] + "+00:00"
-            end_local = datetime.fromisoformat(end_str).astimezone(tz)
-        except (KeyError, ValueError):
-            continue
-        if end_local <= now:
-            continue
-        parsed.append((end_local, it.get("pv_estimate", 0.0)))
+    parsed = _future_intervals(intervals, tz, now)
 
     if not any(pv > 0 for _, pv in parsed):
         return SolarWindow([], 0.0, 0.0, 0.0, "sin sol restante")
@@ -951,6 +991,16 @@ def run_charge_current_controller(cfg: AppConfig, simulate: bool = False) -> Non
     if not cfg.charge_current.enabled and not simulate:
         return
 
+    from datetime import datetime
+    from zoneinfo import ZoneInfo
+    now = datetime.now(ZoneInfo(cfg.system.timezone))
+
+    # v1.106: fuera del valle con carga y de la ventana solar el resultado es
+    # siempre IDLE → ni se lee MODBUS. La simulación se ejecuta siempre.
+    if not simulate and not _charge_current_tick_needed(cfg, now):
+        logger.debug("Controlador corriente de carga: fuera de ventana de carga — tick omitido")
+        return
+
     try:
         state = read_inverter_state(cfg.inverter)
     except InverterError as e:
@@ -964,9 +1014,6 @@ def run_charge_current_controller(cfg: AppConfig, simulate: bool = False) -> Non
         )
         return
 
-    from datetime import datetime
-    from zoneinfo import ZoneInfo
-    now = datetime.now(ZoneInfo(cfg.system.timezone))
     hour = now.hour + now.minute / 60.0
     current = int(round(state.charge_current_max_a))
 

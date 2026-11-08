@@ -3,7 +3,7 @@ test_backup_watch.py — pruebas deterministas de la vigilancia del backup a la 
 
 `check_backup` lee los dos ficheros que deja el contenedor de backup en ./logs y
 decide qué registrar y cuándo avisar por email. Lo delicado es el estado entre
-ejecuciones (cada 5 min): un único email por incidencia, no uno por reintento.
+ejecuciones (cada CHECK_INTERVAL_MIN): un único email por incidencia, no uno por reintento.
 
 Ejecutar:
   PYTHONPATH=. python app/test_backup_watch.py

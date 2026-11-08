@@ -449,6 +449,7 @@ el calentamiento del inversor y de las baterías.
 
 ```
 si not charge_current.enabled y not simulate → return
+si not simulate y not _charge_current_tick_needed(cfg, now) → DEBUG y return   # v1.106
 
 state = read_inverter_state()                     # MODBUS; si falla → WARNING y return
 si state.charge_current_max_a < 1 → WARNING "tope ilegible" y return   # no escribir a ciegas
@@ -659,6 +660,23 @@ fijo, y `window_end` de BALANCE-en-valle también, nunca el `solar_end` real).
   `pv_estimate > 0` — exacto `0.0` en Solcast de noche, sin ambigüedad de `bias` que
   valga — se corta ahí, antes de `get_dynamic_solar_bias`, `_house_power_estimate`
   (la lectura del datalogger, la costosa) y `get_house_power_profile`.
+
+**Puerta de ventana activa (v1.106):** aun con esos guards, cada tick fuera de
+ventana seguía leyendo MODBUS para acabar en IDLE (~600 lecturas/día inútiles con
+`interval_min: 1`). `_charge_current_tick_needed` decide, antes de leer nada, si el
+tick puede hacer algo:
+
+- **valle (00:00–08:00):** solo si `inverter_schedule_state.json` dice
+  `charge_needed` (lo único que activa VALLE / BALANCE-en-valle);
+- **resto del día:** desde el inicio de la primera franja de hoy con
+  `pv_estimate > 0` en Solcast hasta el fin de la última — superconjunto de SOLAR,
+  que usa la producción calibrada > 0.02 kWh;
+- **fail-open:** si Solcast falla o el forecast de hoy viene vacío, el tick se
+  ejecuta como antes.
+
+Único cambio de comportamiento: entre las 08:00 y la primera franja con sol (en
+invierno, el amanecer va después del fin del valle) ya no se fija la corriente; se
+fija en el primer tick con producción. La simulación ignora la puerta.
 
 Los dos guards se probaron con `_solar_surplus_window` real, monkeypatcheando las
 cuatro funciones que llama, para confirmar que con forecast todo a cero NO se llaman
@@ -1310,7 +1328,7 @@ risk factor usa `solar_kwh`, que es un campo original y acumula datos antes.
 | `solar_backfill` | Cron 00:30 | 3600 s | Fijo en el código, no configurable. |
 | `charge_current` | Interval `interval_min` | 120 s | `max_instances=1`, `coalesce=True`, y **`next_run_time` ≈ 20 s tras el arranque**, porque `IntervalTrigger` no dispara al inicio: sin eso, un `make restart` dejaría el inversor con el tope anterior hasta `interval_min` minutos. |
 | `external_backup` | Cron a `backup.schedule_at` | 3600 s | Solo si `backup.enabled`. |
-| `backup_watch` | Interval 5 min | 120 s | Vigilancia del backup a la NAS (`backup_watch.check_backup`, v1.101). `max_instances=1`, `coalesce=True`, primera comprobación ~30 s tras el arranque. Siempre registrado. |
+| `backup_watch` | Interval 60 min (5 min hasta v1.105) | 120 s | Vigilancia del backup a la NAS (`backup_watch.check_backup`, v1.101). `max_instances=1`, `coalesce=True`, primera comprobación ~30 s tras el arranque. Siempre registrado. |
 
 El registro vive en `_register_jobs(scheduler, cfg, timezone)`, separado de
 `start_scheduler` para poder repetirlo: `reschedule(cfg)` hace `remove_all_jobs()` +
@@ -1519,7 +1537,7 @@ nada: se vio en las pruebas con la NAS en solo lectura.
 - `backup_last_ok`, con la hora del último correcto. Al arrancar, si no existe, se
   inicializa desde el diario más reciente de la NAS.
 
-El job `backup_watch` (cada 5 min) registra en el log de la app cada resultado nuevo,
+El job `backup_watch` (cada hora; cada 5 min hasta v1.105 — con un umbral de 26 h no aporta nada) registra en el log de la app cada resultado nuevo,
 con prefijo `[BACKUP]`: INFO si fue bien y ERROR con el motivo si falló. La primera
 comprobación tras arrancar resume el estado. Avisa por email con el mismo mecanismo
 que `scheduler._notify_config_error`:
@@ -1633,7 +1651,7 @@ necesita InfluxDB) y devuelve código de salida agregado. No hay CI.
 |---|---|---|
 | `test_config` | 64 | Carga, precedencia entorno > YAML > default, alias de claves renombradas, tarifas y festivos, `get_modbus_host`, todos los validadores cruzados |
 | `test_decision` | 45 | `decide_charge`, `decide_discharge`, `reference_date`, `is_valley_day`, resúmenes |
-| `test_charge_current` | 44 | `_compute_target_charge_current` (con y sin ventana), `_min_current_for_surplus`, perfil histórico, guards de v1.79 |
+| `test_charge_current` | 59 | `_compute_target_charge_current` (con y sin ventana), `_min_current_for_surplus`, perfil histórico, guards de v1.79, puerta de ventana activa (v1.106) |
 | `test_logger_reader` | 65 | `house_power_w`, `_calculate_stats`, caché de consumo, datalogger SDO, agrupación por hora de registro con huecos y minutos repetidos (v1.102) |
 | `test_charge_current_scenarios` | 22 | Informe narrado: excedente franja a franja, puerta de temperatura, fallback lineal, valle y BALANCE |
 | `test_config_web` | 15 | Modelo ↔ `_EDITABLE_FIELDS` ↔ `CONFIG_SCHEMA`, casteos |

@@ -322,6 +322,43 @@ def main():
     check_eq("con sol restante → SÍ llama a perfil histórico", calls["profile"], 1)
     check_eq("con sol restante → una franja de excedente", len(window.surplus), 1)
 
+    print("=== _charge_current_tick_needed: ventana activa del controlador (v1.106) ===")
+    tz = ZoneInfo("Europe/Madrid")
+    gate_cfg = NS(solcast=NS(), system=NS(timezone="Europe/Madrid"))
+
+    def _slot(h, mi, pv):
+        end = datetime(2026, 11, 9, h, mi, tzinfo=tz).astimezone(ZoneInfo("UTC"))
+        return {"period_end": end.strftime("%Y-%m-%dT%H:%M:%S.0000000Z"), "pv_estimate": pv}
+
+    # Día de noviembre: producción en las franjas que acaban entre 09:00 y 17:30.
+    dia = [_slot(8, 30, 0.0)] + [_slot(9 + i // 2, 30 * (i % 2), 0.8) for i in range(18)] \
+        + [_slot(18, 0, 0.0), _slot(18, 30, 0.0)]
+
+    def gate(h, mi, intervals=None, sched=None, solcast_error=False):
+        def fake_intervals(*a, **k):
+            if solcast_error:
+                raise m.SolcastError("caída")
+            return intervals if intervals is not None else dia
+        real = (m.get_today_intervals, m._load_schedule_state)
+        m.get_today_intervals = fake_intervals
+        m._load_schedule_state = lambda *a, **k: sched
+        try:
+            return m._charge_current_tick_needed(gate_cfg, datetime(2026, 11, 9, h, mi, tzinfo=tz))
+        finally:
+            m.get_today_intervals, m._load_schedule_state = real
+
+    check_eq("valle con carga programada → activo", gate(3, 0, sched=_sched(True, 80)), True)
+    check_eq("valle sin carga programada → omitido", gate(3, 0, sched=_sched(False)), False)
+    check_eq("valle sin estado guardado → omitido", gate(3, 0, sched=None), False)
+    check_eq("08:15, antes de la primera franja con sol → omitido", gate(8, 15), False)
+    check_eq("08:30, empieza la primera franja con sol → activo", gate(8, 30), True)
+    check_eq("12:00, en plena producción → activo", gate(12, 0), True)
+    check_eq("17:20, última franja con sol → activo", gate(17, 20), True)
+    check_eq("17:30, sin producción restante → omitido", gate(17, 30), False)
+    check_eq("21:00 → omitido", gate(21, 0), False)
+    check_eq("Solcast caído → activo (fail-open)", gate(12, 0, solcast_error=True), True)
+    check_eq("forecast de hoy vacío → activo (fail-open)", gate(12, 0, intervals=[]), True)
+
     print()
     if failed:
         print(f"✗ {failed} test(s) fallaron, {passed} OK")
