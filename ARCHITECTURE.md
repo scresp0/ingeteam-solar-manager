@@ -1373,16 +1373,17 @@ Tres servicios:
   (`python -c "import sys; sys.exit(0)"`): solo comprueba que el intérprete arranca.
 - **`influxdb`**: imagen `influxdb:2.7`, bind mounts `./influxdb/{data,config}`,
   inicialización por `DOCKER_INFLUXDB_INIT_*`, puerto 8086, healthcheck `influx ping`.
-- **`backup`** (contenedor `solar-manager-backup`): imagen `influxdb:2.7` con
-  `entrypoint` `bash /scripts/backup_influxdb.sh schedule`. Monta la carpeta `./scripts`
-  (no el fichero suelto: ver §9.6.2), `./influxdb/data` en solo
-  lectura, el volumen NFS `nas-backups` y `./logs` (compartido con `solar-manager`, para
-  dejar el resultado de cada backup). Solo recibe `INFLUXDB_TOKEN` (no `env_file`).
-  Healthcheck `backup.sh check` (último diario de hace menos de 26 h). Ver §9.6.
+- **`backup`** (contenedor `solar-manager-backup`): imagen propia
+  (`docker/backup/Dockerfile`: `influxdb:2.7` + `nfs-common`, v2.03) con
+  `entrypoint` `bash /scripts/backup_influxdb.sh schedule` y `cap_add: SYS_ADMIN` (el
+  script monta la NAS). Monta la carpeta `./scripts` (no el fichero suelto: ver §9.6.2),
+  `./influxdb/data` en solo lectura y `./logs` (compartido con `solar-manager`, para
+  dejar el resultado de cada backup). Solo recibe `INFLUXDB_TOKEN` (no `env_file`) y
+  `NAS_HOST`/`NAS_EXPORT`. Healthcheck `backup.sh check` (último backup correcto de hace
+  menos de 26 h, según `logs/backup_last_ok`; no toca la NAS). Ver §9.6.
 
 `solar-manager` y `backup` limitan su log de Docker (`json-file`, 10 MB × 3). En
-`volumes:` está `nas-backups` (driver `local`, `type: nfs`) y quedan declarados
-`solar-manager-logs`, `influxdb-data` e `influxdb-config`, que **ningún servicio usa**
+`volumes:` quedan declarados `solar-manager-logs`, `influxdb-data` e `influxdb-config`, que **ningún servicio usa**
 (los montajes son bind mounts). Residuo.
 
 ### 9.4 InfluxDB — modelo de datos
@@ -1487,9 +1488,9 @@ Decisiones de la reescritura:
 | **Estado** | **Implementado, inactivo por defecto** (`backup.enabled: false`) | **Activo en producción** (verificado fuera del repo — ver 9.6.2) |
 | Disparo | Job APScheduler diario + `POST /api/backup/run` | Bucle propio del contenedor, 23:57 diario, con recuperación de noches perdidas; `make backup` para uno inmediato |
 | Contenido | `influx backup` + `logs/` + `config.yaml` en un `.tar.gz` | Backup binario (`influx backup`, incluye los metadatos `.bolt`/`.sqlite`) + export line protocol comprimido (`influxd inspect export-lp`) |
-| Transporte | SCP con clave SSH | Volumen NFS de Docker; el host no monta nada |
+| Transporte | SCP con clave SSH | NFS montado por el propio script solo durante cada backup (v2.03); el host no monta nada |
 | Rotación | `retention` últimos ficheros, borrados por SSH | GFS: daily 31, weekly 5, monthly 11, yearly 1 — dimensionada para el WriteOnce de 30 días del destino |
-| Requisitos | Montar la clave SSH (volumen comentado en el compose), clave pública en el destino | Que el export NFS admita la IP del host. Sin `sudo` ni programador del sistema |
+| Requisitos | Montar la clave SSH (volumen comentado en el compose), clave pública en el destino | Que el export NFS admita la IP del host; `cap_add: SYS_ADMIN`. Sin `sudo` ni programador del sistema |
 
 > **No verificable desde el código:** cuál de los dos está realmente activo en la máquina
 > de producción. Depende de `backup.enabled` en el `config.yaml` de producción (que no
@@ -1520,15 +1521,22 @@ principal), `run` (`make backup`) y `check` (healthcheck). Log: `make logs-backu
 3. **Export line protocol** con `influxd inspect export-lp --compress`, leyendo el engine
    de `./influxdb/data` montado **en solo lectura** (los mismos ficheros en uso que leía
    antes con `docker exec`).
-4. Ambos se dejan en `/tmp` del contenedor; el log de las dos herramientas solo se muestra
-   si fallan.
-5. Copia a la NAS y rota por categoría. Las categorías GFS salen de la **franja** a la
-   que corresponde el backup, no de la hora en que se ejecuta.
+4. Ambos se dejan en `/tmp` del contenedor y se empaquetan en **un único fichero**
+   `AAAA-MM-DD-hhmm.tar.gz` (`binary/` + `export.lp.gz`). El log de las dos
+   herramientas solo se muestra si fallan.
+5. **Monta la NAS**, copia el fichero a cada categoría como `.tmp-<nombre>`, lo renombra
+   al nombre definitivo cuando ha llegado entero, rota y **desmonta** (el trap de salida
+   desmonta pase lo que pase). Las categorías GFS salen de la **franja** a la que
+   corresponde el backup, no de la hora en que se ejecuta.
 6. Sin *fallbacks* silenciosos: `set -euo pipefail`, trap de limpieza de `/tmp` y
    `flock` contra dos backups simultáneos (`schedule` y un `make backup`).
+7. **Plazo máximo en cada operación** (`timeout -k 10`): montar 60 s; `mkdir`/`find`/
+   `mv`/`rm` sobre la NAS 120 s; cada copia 900 s; `influx backup` y `export-lp` 1800 s.
+   Pasado el plazo, el backup termina en ERROR con «Sin respuesta en N s: <operación>».
+   No `-s KILL` a secas: bash anota «Killed» y esa línea acabaría en el email.
 
-**Programación (`schedule`).** Cada minuto compara el último diario de la NAS con la
-última franja de las `BACKUP_AT` (23:57) ya pasada; si falta, lo hace. La misma regla
+**Programación (`schedule`).** Cada minuto compara el último backup correcto
+(`logs/backup_last_ok`; hasta v2.02, el último diario de la NAS) con la última franja de las `BACKUP_AT` (23:57) ya pasada; si falta, lo hace. La misma regla
 cubre el horario normal y **la recuperación de una noche perdida**: con el Mac apagado
 o dormido, o el contenedor parado, el backup se hace en cuanto vuelve a correr, con las
 categorías de esa noche (un domingo perdido sigue contando como semanal). Tras un fallo
@@ -1548,8 +1556,10 @@ nada: se vio en las pruebas con la NAS en solo lectura.
 
 - `backup_status.json`, con el último intento: `status` `ok`/`error`, `at`, `backup` y
   `message` (las últimas líneas de stderr). Se escribe de forma atómica (tmp + `mv`).
-- `backup_last_ok`, con la hora del último correcto. Al arrancar, si no existe, se
-  inicializa desde el diario más reciente de la NAS.
+- `backup_last_ok`, con la hora del último correcto. Desde v2.03 es también lo que usan
+  el bucle y el healthcheck, así que ninguno de los dos necesita la NAS. Si no existe
+  (primer arranque), se hace un backup enseguida, que lo crea. Sin `/logs` montado,
+  `schedule` se niega a arrancar (haría un backup cada minuto).
 
 El job `backup_watch` (cada hora; cada 5 min hasta v1.105 — con un umbral de 26 h no aporta nada) registra en el log de la app cada resultado nuevo,
 con prefijo `[BACKUP]`: INFO si fue bien y ERROR con el motivo si falló. La primera
@@ -1559,10 +1569,10 @@ que `scheduler._notify_config_error`:
 1. Cuando el backup **pasa** a error. Los reintentos que siguen fallando van al log sin
    repetir el email.
 2. Cuando el último correcto tiene **más de 26 h** o no hay ninguno, como mucho una vez
-   cada 24 h. Es lo que cubre los fallos que el contenedor no puede contar: que no
-   arranque (Docker no monta el volumen si la NAS no responde; comprobado, falla en
-   ~8 s), que se cuelgue en el montaje NFS (`hard`, espera sin dar error) o que esté
-   parado.
+   cada 24 h. Es lo que cubre los fallos que el contenedor no puede contar: que esté
+   parado o que el bucle se cuelgue. Hasta v2.02 cubría además que no arrancara (Docker
+   no montaba el volumen NFS si la NAS no respondía, 2026-11-06) y el cuelgue del
+   montaje `hard` (2026-11-09): fue el único aviso de este último, a las 51 h.
 
 «Ya hay un backup en curso» (código 75, un `make backup` mientras corre el programado)
 no cuenta como fallo y no toca el estado. La app nunca se bloquea por el backup: es
@@ -1572,8 +1582,10 @@ otro contenedor y `solar-manager` no depende de él.
 0 y deja el código en `RUN_RC`: un `return` distinto de 0 haría saltar `set -e` en el
 bucle y lo mataría.
 
-**Healthcheck de Docker**: *unhealthy* si el último diario tiene más de 26 h o no hay
-ninguno. Complementa la vigilancia de la app.
+**Healthcheck de Docker**: *unhealthy* si el último backup correcto tiene más de 26 h o
+no consta ninguno. Lee `logs/backup_last_ok`, no la NAS: hasta v2.02 listaba sus
+diarios y, con la montura colgada, cada healthcheck dejaba otro `find` bloqueado.
+Complementa la vigilancia de la app.
 
 **Se monta la carpeta `./scripts`, no el fichero.** Un bind mount de un fichero suelto
 queda atado a su inode. Git, al cambiar de rama o hacer merge, reescribe el fichero con
@@ -1584,13 +1596,14 @@ funciones. El montaje de la carpeta resuelve el nombre en cada acceso.
 
 **Destino y WriteOnce**
 
-- Volumen `nas-backups` → `numancia.metafrase.net:/volume4/APP-BACKUPS` (Synology,
-  `172.24.2.20`) → `solar-manager-backup/{daily,weekly,monthly,yearly}/<YYYYMMDD_HHMMSS>/{binary/, export.lp.gz}`.
+- `NAS_HOST:NAS_EXPORT` = `numancia.metafrase.net:/volume4/APP-BACKUPS` (Synology,
+  `172.24.2.20`), montado en `/nas` con `vers=4.0,soft,timeo=100,retrans=3`
+  (`NAS_MOUNT_OPTS`) → `solar-manager-backup/{daily,weekly,monthly,yearly}/AAAA-MM-DD-hhmm.tar.gz`.
+  Hasta v2.02 cada backup era un directorio `<YYYYMMDD_HHMMSS>/{binary/, export.lp.gz}`;
+  los dos formatos conviven y los antiguos salen por rotación.
   El export solo admite la IP del Mac (`172.24.3.34`); la NAS asigna todo al uid 1024
-  (squash a admin). El cliente NFS es el de la VM de Docker.
-- Docker guarda las opciones del volumen al **crearlo**: cambiar de NAS exige borrar
-  el volumen (`docker volume rm solar-manager_nas-backups`) con el contenedor parado.
-  Si la NAS no responde cuando arranca Docker, el contenedor no llega a arrancar.
+  (squash a admin). Cambiar de NAS = cambiar las variables del compose.
+- NFSv4.1 no está disponible en el DSM (el montaje se queda en `EXCHANGE_ID`); se usa 4.0.
 - El share tiene **WriteOnce**: cada fichero queda inmutable desde **2 h** después de su
   última escritura y durante **30 días**. La rotación no puede borrar una copia bloqueada
   (`rm` fallaría y el backup acabaría en `ERROR` cada noche), así que las retenciones
@@ -1606,10 +1619,42 @@ funciones. El montaje de la carpeta resuelve el nombre en cada acceso.
 | `monthly` | Último día del mes | 11 |
 | `yearly` | 31 de diciembre | 1 (solo año en curso) |
 
-Los directorios se nombran `YYYYMMDD_HHMMSS`, así que la rotación ordena por nombre
-(orden alfabético = cronológico).
+La rotación (`list_backups`) ordena por la fecha que codifica el nombre (sus dígitos,
+completados a 14), no por el nombre: en orden alfabético `2026-…` va **antes** que
+`20261…` y se borrarían los nuevos antes que los antiguos. Los `.tmp-*` no cuentan; se
+intentan borrar en cada backup (`clean_partials`) y, si ya los bloquea el WriteOnce, se
+deja un AVISO en el log hasta que venza.
 
-**Verificación (2026-11-05)**:
+**Restaurar**: `tar xzf AAAA-MM-DD-hhmm.tar.gz` da `binary/` (para `influx restore`) y
+`export.lp.gz` (line protocol, para `influx write`).
+
+**Incidente del 2026-11-09 y montaje bajo demanda (v2.03).** Docker Desktop se
+autoactualizó de 4.98.0 a 4.99.0 el 2026-11-09 a las 19:23 (kernel de la VM
+`7.0.14-linuxkit`). Esa noche la copia a la NAS, sobre el volumen NFS de Docker montado
+de forma permanente con `hard`, se quedó en el OPEN de NFSv4.0 al crear el segundo
+fichero: avanzaba un fichero cada ~1 h 45 min, sin error. El bucle no recuperó el
+control en 36 h, los `find` del healthcheck se apilaban detrás y el único aviso fue el
+de antigüedad de la app (51 h). Reiniciar el contenedor bloqueó el daemon de Docker
+(hilo del kernel del cliente NFS en `RENEW`); hizo falta reiniciar Docker Desktop, y
+tras reiniciarlo el volumen volvió a colgarse. En cambio, una montura nueva hecha desde
+un contenedor, tanto en su red como en la de la VM, escribía al instante. No se llegó
+a saber qué rompe la montura del volumen; el diseño de v2.03 la elimina:
+- la NAS se monta solo durante la copia, desde el script y en el espacio de red del
+  contenedor (si se atasca, reiniciar el contenedor basta);
+- montura `soft` y plazo máximo en cada operación: un cuelgue es un ERROR con su
+  motivo y un email, no silencio;
+- un único fichero por backup, copiado con nombre temporal y renombrado al final (la
+  copia parcial del 9, `daily/20261109_235722`, contaba como backup válido y queda
+  inmutable hasta diciembre);
+- bonus: el contenedor ya no depende de que la NAS responda al arrancar Docker
+  (incidente DNS del 2026-11-06).
+
+Verificado el 2026-11-11: backup real en 1 s con la NAS desmontada al acabar, contenido
+del `.tar.gz` leído de vuelta (36 entradas), orden de rotación con ambos formatos, y NAS
+inaccesible (`NAS_HOST=10.255.255.1`) → ERROR «Sin respuesta en 60 s: mount …» a los
+61 s con `status: error` limpio. No se ha simulado un cuelgue a mitad de copia.
+
+**Verificación inicial (2026-11-05, diseño con volumen NFS)**:
 
 - Pruebas con un `tmpfs` en el papel de NAS, InfluxDB real y datos en solo lectura:
   - el arranque con la NAS vacía hace el backup pendiente, y un segundo arranque no lo repite;
