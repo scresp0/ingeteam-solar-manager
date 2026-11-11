@@ -417,7 +417,7 @@ def _run(cfg: AppConfig, logger: logging.Logger, notifier: CycleEmailNotifier) -
 
     logger.info(charge_oneliner(inp, charge))
     logger.info(discharge_oneliner(inp, discharge))
-    logger.debug("\n" + decision_summary(inp, charge, discharge))
+    logger.info("\n" + decision_summary(inp, charge, discharge))
 
     schedule_before = _read_schedule_before(cfg, logger)
     charge_upd, discharge_upd, charge_soc_target = _needs_update(schedule_before, charge, discharge)
@@ -491,7 +491,7 @@ def _run_recheck(cfg: AppConfig, logger: logging.Logger, notifier: CycleEmailNot
 
     logger.info(charge_oneliner(inp, charge))
     logger.info(discharge_oneliner(inp, discharge))
-    logger.debug("\n" + decision_summary(inp, charge, discharge))
+    logger.info("\n" + decision_summary(inp, charge, discharge))
 
     schedule_before = _read_schedule_before(cfg, logger)
     charge_upd, discharge_upd, charge_soc_target = _needs_update(schedule_before, charge, discharge)

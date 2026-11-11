@@ -321,7 +321,7 @@ no se toca (la carga solar es libre). La navegación Playwright es por etiqueta 
 por índice, así que la sección extra no descoloca `read_inverter_schedule`.
 
 ### Formato de log de decisiones y configuración
-`decision.py` expone `charge_oneliner()` y `discharge_oneliner()` que emiten líneas con prefijo `[CARGA]`/`[DESCARGA]` al nivel INFO. El detalle completo va a DEBUG. Estos prefijos los parsean tanto la web UI (badges de color, secciones colapsables) como `notifier.py` (tarjetas en el email HTML).
+`decision.py` expone `charge_oneliner()` y `discharge_oneliner()` que emiten líneas con prefijo `[CARGA]`/`[DESCARGA]` al nivel INFO, seguidas del resumen detallado (`decision_summary`, también INFO desde v2.04: tramo, solar efectiva por día, energía necesaria a las 08:00, fin del tramo libre/bloqueada y red que ahorra bloquear). Estos prefijos los parsean tanto la web UI (badges de color, secciones colapsables) como `notifier.py` (tarjetas en el email HTML).
 
 `main.py` emite además dos líneas de configuración del inversor al nivel INFO:
 - `[ANTES] Carga (6.3.1): DESACTIVADA | Descarga (6.3.2): LIBRE` — estado real leído del inversor antes de cualquier escritura
