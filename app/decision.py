@@ -406,7 +406,7 @@ def _horizonte(p: _Plan) -> str:
 
 def decision_summary(inp: DecisionInput, charge: ChargeDecision,
                      discharge: DischargeDecision) -> str:
-    """Resumen detallado para el log (DEBUG)."""
+    """Resumen detallado para el log (INFO)."""
     p = _plan(inp)
     cap = inp.battery_capacity_kwh
     lines = [
