@@ -80,8 +80,13 @@ services:
   # backup inmediato: `make backup`. La app vigila el resultado (app/backup_watch.py).
   # Detalle en ARCHITECTURE §9.6.
   backup:
-    image: influxdb:2.7        # trae `influx` (backup por HTTP) e `influxd` (export-lp)
+    # influxdb:2.7 (trae `influx` e `influxd`) + cliente NFS: el script monta la NAS
+    # solo durante cada backup (v2.03; antes, volumen NFS permanente → se colgó)
+    build: ./docker/backup
     container_name: solar-manager-backup
+    # Necesario para que el script haga `mount` (sin `privileged`)
+    cap_add:
+      - SYS_ADMIN
     restart: unless-stopped
     entrypoint: ["bash", "/scripts/backup_influxdb.sh", "schedule"]
 
@@ -92,6 +97,9 @@ services:
       - INFLUXDB_TOKEN=${INFLUXDB_TOKEN}
       - INFLUX_ORG=${INFLUXDB_ORG:-solar}
       - INFLUX_BUCKET=${INFLUXDB_BUCKET:-solar-manager}
+      # NAS (Synology, WriteOnce 2 h / 30 días). El export solo admite la IP del host.
+      - NAS_HOST=numancia.metafrase.net
+      - NAS_EXPORT=/volume4/APP-BACKUPS
 
     volumes:
       # La CARPETA, no el fichero suelto: un bind mount de fichero queda atado a su
@@ -100,7 +108,6 @@ services:
       - ./scripts:/scripts:ro
       # export-lp lee el engine directamente: datos de InfluxDB en SOLO LECTURA
       - ./influxdb/data:/var/lib/influxdb2:ro
-      - nas-backups:/nas
       # Compartido con solar-manager (/app/logs): aquí deja el resultado de cada
       # backup (backup_status.json, backup_last_ok) para que la app lo vigile
       # (app/backup_watch.py) y lo registre en su log
@@ -110,7 +117,8 @@ services:
       influxdb:
         condition: service_healthy
 
-    # Unhealthy si el último backup diario de la NAS tiene más de 26 h
+    # Unhealthy si el último backup correcto (logs/backup_last_ok) tiene más de 26 h.
+    # No toca la NAS.
     healthcheck:
       test: ["CMD", "bash", "/scripts/backup_influxdb.sh", "check"]
       interval: 10m
@@ -125,16 +133,6 @@ services:
         max-file: "3"
 
 volumes:
-  # NAS de backups (Synology, WriteOnce 2 h / 30 días). El export solo admite la IP
-  # del host. ⚠️ Docker guarda estas opciones al CREAR el volumen: para cambiar de
-  # NAS, `docker compose rm -sf backup && docker volume rm solar-manager_nas-backups`
-  # y volver a levantar.
-  nas-backups:
-    driver: local
-    driver_opts:
-      type: nfs
-      o: "addr=numancia.metafrase.net,nfsvers=4"
-      device: ":/volume4/APP-BACKUPS"
   solar-manager-logs:
   influxdb-data:
   influxdb-config:
