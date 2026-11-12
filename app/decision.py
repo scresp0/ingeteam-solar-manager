@@ -258,11 +258,17 @@ def _simulate(inp, timeline, energy, e_min, e_max, end_h, block: bool) -> tuple:
 
 def _need_for_day(inp, timeline, e_min, e_max) -> float:
     """Energía mínima a las 08:00 del día 0 para cubrir sus horas caras
-    (08–24) sin bajar del mínimo, más el margen de seguridad."""
-    need = e_min + inp.safety_margin_kwh
+    (08–24) sin bajar del mínimo, más el margen de seguridad.
+
+    El margen es el suelo de todo el recorrido, no solo el punto de partida a
+    las 24:00: si fuera solo eso, el excedente de mediodía lo anularía y la
+    mañana, antes de que el sol cubra la casa, quedaría sin margen (v2.05,
+    noche del 2026-11-12)."""
+    floor = min(e_max, e_min + inp.safety_margin_kwh)
+    need = floor
     for k, h, eff, cons, _ in reversed(timeline):
         if k == 0 and h > NIGHT_END_H:
-            need = min(e_max, max(e_min, need + cons - eff))
+            need = min(e_max, max(floor, need + cons - eff))
     return need
 
 
