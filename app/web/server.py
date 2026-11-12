@@ -557,6 +557,7 @@ def create_app(cfg: AppConfig) -> FastAPI:
             "scheduler":  "app.test_scheduler",
             "schedule_modbus": "app.test_schedule_modbus",
             "simulate_current": "app.simulate_charge_current",
+            "need_margin": "app.diag_need_margin",
         }
         if test_name not in allowed:
             return JSONResponse(status_code=400,

@@ -468,7 +468,7 @@ El campo `night_consumption_kwh` en `stats_diarias` se añadió en v1.25. Regist
 Dos familias con propósitos distintos; el prefijo lo dice:
 
 - **`test_*`** — deterministas: no tocan inversor, Solcast ni InfluxDB. **Un fallo es siempre una regresión del código.** Son `decision`, `charge_current`, `charge_current_scenarios`, `logger_reader`, `config`, `config_web`, `storage`, `notifier`, `scheduler`, `schedule_modbus` (decodificación de los bits de 6.3.1/6.3.2, v1.96) `solcast` (errores de red y fallback a caché caducada, v1.100) y `backup_watch` (vigilancia del backup: un email por incidencia, aviso de backup parado, recuperación; v1.101).
-- **`diag_*`** — necesitan hardware o internet y solo imprimen lo que encuentran (`diag_inverter`, `diag_solcast`, `diag_automation`, más el ya existente `diag_forecast_bias`). No afirman nada: un fallo suyo significa que el equipo no responde. **No los uses como red de seguridad.**
+- **`diag_*`** — necesitan hardware o internet y solo imprimen lo que encuentran (`diag_inverter`, `diag_solcast`, `diag_automation`, más el ya existente `diag_forecast_bias` y `diag_need_margin`, v2.06: mide sobre el histórico si `safety_margin_kwh` cubre el error de la energía necesaria a las 08:00 y del consumo nocturno, y el sesgo de Solcast por franja; repetirlo en invierno). No afirman nada: un fallo suyo significa que el equipo no responde. **No los uses como red de seguridad.**
 - **`run_cycle.py`** (antes `test_main.py`) — no es un test: `POST /api/cycle` lo lanza como subproceso, así que es camino de producción.
 
 **`make test`** ejecuta la batería determinista en un solo contenedor y devuelve código de salida agregado. No hay CI: si tocas lógica, pásalo antes de commitear.
