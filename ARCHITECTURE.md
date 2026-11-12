@@ -171,6 +171,26 @@ si es valle.
 - consumo de la casa plano: `night_consumption / 8` por hora de 00 a 08 y
   `(daily − night) / 16` de 08 a 24.
 
+**Solar efectiva ≠ «Est. calibrado» de la web.** La web muestra `p50 · solar_bias_factor`:
+la producción **esperada** (lo más probable). La decisión usa la solar efectiva, más baja
+a propósito: es la cifra **prudente** con que planifica, porque se decide a las 23:55 y
+pasadas las 08:00 ya no hay carga barata que corrija un día peor que el medio. Ejemplo
+del 2026-11-12: p50 14,89 / p10 4,81, rf 0,35, factor 0,872 → esperada 12,98 kWh,
+efectiva 9,89 kWh. El factor de calibración corrige el sesgo medio; el `risk_factor`, la
+dispersión hacia el p10.
+
+**El mínimo y el margen.** Todo se cuenta en energía absoluta con el mínimo como suelo
+(`min_soc_pct` leído del inversor): con SOC 35 % y mínimo 30 % la decisión trabaja con un
+5 % útil, no con un 35 %. `safety_margin_kwh` es el colchón sobre ese mínimo que la
+reserva de las 08:00 conserva durante todo el día (v2.05; antes el excedente de mediodía
+lo anulaba). Lo que se carga de margen y no se usa no se pierde: queda en la batería y
+desplaza red más tarde, así que en invierno su coste es casi solo el rendimiento
+(~10 % de lo cargado de más); en días de sol que llenaría la batería sí desplaza solar.
+Medición del 2026-11-12 (`diag_need_margin`, 29 días de otoño): error de la mañana
+máx +0,54 kWh, nocturno máx +1,16 (solo cuenta si la batería se usa de noche); el
+usuario subió el margen de producción de 1,5 a **2,0 kWh** para el invierno. Repetir
+el diagnóstico en pleno invierno (dic–ene) y revisar el valor en primavera.
+
 **Lógica exacta** (`_plan`):
 
 ```
