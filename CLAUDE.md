@@ -258,7 +258,7 @@ Una sola función, `decision.decide(inp) → (ChargeDecision, DischargeDecision)
 
 ```
 need = mínimo + margen + horas caras de mañana − sol   (solo si el día del tramo es laborable;
-       franja a franja hacia atrás; día valle → need = mínimo)
+       franja a franja hacia atrás con suelo mínimo + margen, v2.05; día valle → need = mínimo)
 si laborable y bloqueada no llega a need y hay ventana (antes de 08:00) → CARGAR hasta need (6.3.1)
 si usándola no llega a need                                             → BLOQUEAR (6.3.2)
 si coste(bloqueada) < coste(libre)                                      → BLOQUEAR

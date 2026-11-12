@@ -175,8 +175,13 @@ si es valle.
 ```
 need = mínimo                                      # día valle: no hay horas caras mañana
 si el día del tramo es laborable:
-    need = energía a las 08:00 para cubrir sus horas caras (08–24) sin bajar del
-           mínimo, recorriendo sus franjas hacia atrás, + safety_margin_kwh
+    need = energía a las 08:00 para cubrir sus horas caras (08–24) sin bajar de
+           mínimo + safety_margin_kwh, recorriendo sus franjas hacia atrás
+    # El margen es el suelo de todo el recorrido (v2.05). Hasta v2.04 solo se
+    # sumaba a las 24:00 y el suelo era el mínimo a secas: el excedente de
+    # mediodía lo anulaba y la mañana, antes de que el sol cubra la casa, quedaba
+    # sin margen. Noche del 2026-11-12: SOC 34 %, mínimo 30 %, need = mínimo +
+    # 0,33 kWh → no cargó con un 4 % útil; con el margen habría cargado al ~38 %.
 
 end_free  = energía al final del tramo usando la batería
 end_block = energía al final del tramo con la descarga bloqueada (solo gana excedente)
@@ -853,7 +858,7 @@ difiere).
 | `risk_factor` | float `[0,1]` | 0.7 | Peso de p10 frente a p50 en `solar_effective`. 1 = totalmente pesimista. Fallback del dinámico. Override: `RISK_FACTOR`. |
 | `min_soc_pct` | float `[0,100]` | 15.0 | SOC mínimo. **Solo fallback**: si el inversor devuelve un valor > 0 en el holding 40126, gana el del inversor. Override: `MIN_SOC_PCT`. |
 | `max_soc_pct` | float `[0,100]`, **> `min_soc_pct`** | 95.0 | Tope de carga. Override: `MAX_SOC_PCT`. |
-| `safety_margin_kwh` | float `≥ 0` | 1.0 | Colchón que se suma una vez al objetivo de carga (horas caras del día siguiente). Override: `SAFETY_MARGIN_KWH`. |
+| `safety_margin_kwh` | float `≥ 0` | 1.0 | Colchón sobre el mínimo que la reserva de las 08:00 conserva durante todas las horas caras del día siguiente; también en la mañana de un día con excedente (v2.05). Se suma una vez al objetivo de carga. Override: `SAFETY_MARGIN_KWH`. |
 | `night_consumption_kwh` | float `≥ 0` | 3.5 | Consumo 00:00–07:59. Fallback del dinámico. Override: `NIGHT_CONSUMPTION_KWH`. |
 | `night_consumption_window_days` | int `≥ 7` | 30 | Ventana promediada. |
 | `night_consumption_min_days_in_window` | int `≥ 1` | 14 | Días con dato exigidos dentro de la ventana. Alias aceptado: `night_consumption_min_days`. |

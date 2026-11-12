@@ -235,6 +235,20 @@ c1, _ = decide(make_inp(lun, 40, [POOR, (0, 0, 0), (0, 0, 0), (0, 0, 0)]))
 check("el horizonte no infla la carga (la noche siguiente se vuelve a cargar)",
       abs(c1.target_kwh - c.target_kwh) < 0.01, (c1.target_kwh, c.target_kwh))
 
+# Noche del jueves 12/11 (re-evaluación de las 02:30, datos del log): SOC 34 %,
+# mínimo 30 %, día con excedente a mediodía. Hasta v2.04 el excedente anulaba
+# el margen y no cargaba con solo un 4 % útil para la mañana.
+jue = dict(daily_consumption_kwh=10.013, night_consumption_kwh=2.809,
+           risk_factor=0.352, solar_bias_factor=0.872, safety_margin_kwh=1.5)
+inp = make_inp(datetime(2026, 11, 12, 2, 30), 34,
+               [(4.81, 14.89, 24.69), (3.03, 9.99, 21.46),
+                (0.79, 5.97, 17.9), (0.51, 6.02, 20.78)], **jue)
+p = _plan(inp)
+check("día con excedente: el margen se conserva a las 08:00",
+      p.reserve >= 0.30 * CAP + 1.5 - 1e-9, p.reserve)
+c, _ = decide(inp)
+check("noche del 12/11 con SOC 34 % y mínimo 30 %: carga", c.charge_needed, c)
+
 inp = make_inp(datetime(2026, 11, 13, 23, 55), 30, [(0, 0, 0)] * 4)   # viernes → sábado
 c, d = decide(inp)
 check("día valle con la batería en el mínimo: no carga", not c.charge_needed, c)
