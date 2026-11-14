@@ -131,6 +131,9 @@ class ChargeDecision:
     clamped: bool
     valley_day_skip: bool = False   # el día del tramo es valle (nombre histórico, InfluxDB)
     dry_run: bool = False
+    # v2.09 — carga de reserva: día valle con SOC bajo el mínimo → cargar de red
+    # hasta el mínimo (Prog 2 de 6.3.1 hasta las 23:59; se libera al llegar).
+    valley_reserve: bool = False
 
 
 @dataclass
@@ -160,6 +163,7 @@ class _Plan:
     end_block: float
     action: str            # "free" | "block" | "block_need" | "charge"
     target_kwh: float
+    reserve_charge: bool   # v2.09: día valle con SOC bajo el mínimo → cargar hasta e_min
     days: list             # [(fecha, valle, rf, solar_efectiva_kwh)]
     clamped: bool
     saving: float          # coste_libre − coste_bloqueada (kWh de red)
@@ -354,6 +358,15 @@ def _plan(inp: DecisionInput) -> _Plan:
     else:
         action = "free"
 
+    # v2.09 — Un día valle nunca carga para mañana, pero si el SOC está por debajo
+    # del mínimo (p. ej. tras subirlo como reserva para cortes) se carga de red
+    # hasta él. Va aparte de `action`: la descarga sigue su propio cálculo.
+    # Tolerancia de 1 punto de SOC: con SOC Min reteniendo la batería, el SOC puede
+    # quedarse en mínimo − 1 por redondeo y no merece una carga de red.
+    reserve_charge = valley0 and energy < e_min - 0.01 * cap - 1e-9
+    if reserve_charge:
+        target = e_min
+
     days = []
     for k in range(horizon):
         d = day0 + timedelta(days=k)
@@ -362,7 +375,7 @@ def _plan(inp: DecisionInput) -> _Plan:
                      round(_rf(inp, k), 2), round(solar, 2)))
 
     return _Plan(day0, valley0, start_h, end_h, energy, e_min, e_max, need,
-                 end_free, end_block, action, target, days, clamped,
+                 end_free, end_block, action, target, reserve_charge, days, clamped,
                  round(cost_free - cost_block, 2))
 
 
@@ -383,8 +396,8 @@ def decide(inp: DecisionInput, dry_run: bool = False) -> tuple[ChargeDecision, D
     """Decide carga (6.3.1) y descarga (6.3.2) para el tramo valle en curso o siguiente."""
     p = _plan(inp)
     cap = inp.battery_capacity_kwh
-    charge = p.action == "charge"
-    if charge:
+    charge = p.action == "charge" or p.reserve_charge
+    if p.action == "charge":
         end = p.target_kwh
     elif p.action == "free":
         end = p.end_free
@@ -409,6 +422,7 @@ def decide(inp: DecisionInput, dry_run: bool = False) -> tuple[ChargeDecision, D
         clamped=p.clamped,
         valley_day_skip=p.valley,
         dry_run=dry_run,
+        valley_reserve=p.reserve_charge,
     )
     dd = DischargeDecision(
         # Cargando, la ventana de 6.3.1 ya impide descargar en el valle.
@@ -486,9 +500,10 @@ def charge_oneliner(inp: DecisionInput, result: ChargeDecision) -> str:
     solar = f"solar efectiva {_pct_kwh(result.solar_effective_kwh, cap)}"
 
     if result.charge_needed:
+        reserva = "reserva hasta SOC mín (se libera al llegar) · " if result.valley_reserve else ""
         return (
             f"[CARGA] SÍ → SOC {result.target_soc_pct}% · "
-            f"+{result.to_charge_kwh} kWh desde red · {_tramo(p)} · "
+            f"+{result.to_charge_kwh} kWh desde red · {reserva}{_tramo(p)} · "
             f"{soc} → {fin} {_pct_kwh(result.energy_at_dawn_kwh, cap)} · "
             f"{solar} · déficit {_pct_kwh(result.deficit_kwh, cap)}"
         )

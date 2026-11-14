@@ -496,6 +496,27 @@ Log: `[SOC MÍN] 30% → 45% · día nublado (claridad 0.28 < 0.5) · SOC Recove
 (verificado por MODBUS)`; `notifier` lo pinta como fila «SOC mínimo (6.3)» de la tabla
 ANTES/DESPUÉS.
 
+**Carga de reserva en día valle (v2.09).** SOC Min solo impide descargar; no carga de
+red, y un día valle la decisión no carga para mañana. Comprobado en vivo el 2026-11-14
+(SOC 40 %, SOC Min 45 %, 6.3.1 desactivada): batería a 0 W, FV ~110 W y la casa
+tirando ~300–450 W de red. Por eso:
+- `_plan`: si el tramo es día valle y el SOC está más de 1 punto por debajo del mínimo
+  (`reserve_charge`), se carga de red hasta `e_min`. Va **aparte** de `action`: la
+  descarga (6.3.2) sigue su cálculo de coste. `ChargeDecision.valley_reserve`.
+- `set_charge_schedule(weekend_all_day=True)`: Prog 2 (S-D) de 6.3.1 hasta las **23:59**
+  (no 07:59), para que cargue aunque se decida a mediodía. Prog 1 (L-V) no cambia; un
+  festivo entre semana carga en su ventana nocturna. `decode_schedule` lo detecta por
+  40063 = 23:59 con Prog 2 en S-D (`ScheduleState.charge_all_day`, fuera de `==`) y
+  `_needs_update` lo compara.
+- **Liberación** (`main.run_reserve_release`, job `reserve_release` cada 5 min): solo lee
+  MODBUS; si la carga de reserva está activa y el SOC llegó a su SOC Grid, desactiva
+  6.3.1 — con ella activa la batería no descarga nada («todo o nada»); sin ella, SOC Min
+  la retiene y la casa tira de red. Una escritura perdida se reintenta en el siguiente
+  tick. Las noches laborables no se liberan: allí 6.3.1 carga hasta la energía de las
+  horas caras de mañana (> SOC Min) y debe retenerla hasta las 07:59.
+- `set_charge_schedule` espera ahora la respuesta de la escritura
+  (`_click_write_confirmed`, la misma espera que `set_min_soc`).
+
 ---
 
 ## 4. Parámetros dinámicos (calibración desde InfluxDB)

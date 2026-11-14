@@ -364,6 +364,38 @@ def _apply_outage_reserve(cfg: AppConfig, logger: logging.Logger, inp: DecisionI
                 f"{before_rec}% → {recovery}% (verificado por MODBUS)")
 
 
+def run_reserve_release(cfg: AppConfig) -> None:
+    """Libera la carga de reserva de día valle al llegar al objetivo (v2.09).
+
+    Job periódico. Solo lee MODBUS (≈0,3 s): si 6.3.1 tiene activa la carga de
+    reserva (Prog 2 hasta las 23:59) y el SOC ya alcanzó su SOC Grid, la
+    desactiva. Con 6.3.1 activa la batería no descarga nada («todo o nada»);
+    desactivada, SOC Min la retiene y la casa tira de red si no hay sol. Si la
+    escritura se pierde, el siguiente tick vuelve a intentarlo."""
+    logger = logging.getLogger("app.main")
+    sched = read_schedule_state(cfg.inverter, quiet=True)
+    if sched is None or not (sched.charge_active and sched.charge_all_day):
+        return
+    try:
+        soc = read_inverter_state(cfg.inverter).soc_pct
+    except InverterError as e:
+        logger.warning(f"[RESERVA] no se pudo leer el SOC: {e}")
+        return
+    if soc < sched.charge_soc_pct:
+        logger.debug(f"[RESERVA] cargando: SOC {soc}% < objetivo {sched.charge_soc_pct}%")
+        return
+    if cfg.system.dry_run:
+        logger.info(f"[RESERVA] [DRY RUN] SOC {soc}% ≥ {sched.charge_soc_pct}% — "
+                    "se desactivaría 6.3.1")
+        return
+    logger.info(f"[RESERVA] SOC {soc}% ≥ objetivo {sched.charge_soc_pct}% → desactivando 6.3.1; "
+                "SOC Min retiene la batería y la casa tira de red si no hay sol")
+    try:
+        set_charge_schedule(cfg=cfg.inverter, charge_needed=False)
+    except AutomationError as e:
+        logger.error(f"[RESERVA] no se pudo desactivar 6.3.1 (se reintenta en el próximo tick): {e}")
+
+
 def _read_schedule_before(cfg: AppConfig, logger: logging.Logger) -> ScheduleState | None:
     """Lee config actual del inversor (6.3.1/6.3.2) y loguea estado ANTES."""
     schedule_before: ScheduleState | None = None
@@ -397,6 +429,7 @@ def _needs_update(
         schedule_before is None
         or schedule_before.charge_active != charge.charge_needed
         or (charge.charge_needed and schedule_before.charge_soc_pct != charge_soc_target)
+        or (charge.charge_needed and schedule_before.charge_all_day != charge.valley_reserve)
     )
     discharge_needs_update = (
         schedule_before is None
@@ -426,6 +459,7 @@ def _apply_inverter_decisions(
                 charge_needed=charge.charge_needed,
                 target_soc_pct=charge.target_soc_pct,
                 dry_run=cfg.system.dry_run,
+                weekend_all_day=charge.valley_reserve,
             )
         except AutomationError as e:
             logger.error(f"Error al configurar carga (6.3.1): {e}")
@@ -448,7 +482,9 @@ def _apply_inverter_decisions(
         logger.info("6.3.2 sin cambios — configuración ya correcta en el inversor")
 
     after_charge_str = (
-        f"ACTIVA (SOC {charge_soc_target}%)" if charge.charge_needed else "DESACTIVADA"
+        (f"ACTIVA (SOC {charge_soc_target}%, hasta 23:59)" if charge.valley_reserve
+         else f"ACTIVA (SOC {charge_soc_target}%)")
+        if charge.charge_needed else "DESACTIVADA"
     )
     after_discharge_str = "BLOQUEADA" if discharge.discharge_blocked else "LIBRE"
     dry_prefix = "[DRY RUN] " if cfg.system.dry_run else ""

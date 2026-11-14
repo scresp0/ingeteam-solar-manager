@@ -166,6 +166,21 @@ def _register_jobs(scheduler: BlockingScheduler, cfg: AppConfig, timezone: str) 
         next_run_time=datetime.now(ZoneInfo(timezone)) + timedelta(seconds=30),
     )
 
+    # v2.09 — Liberación de la carga de reserva de día valle: cada 5 min lee por
+    # MODBUS si 6.3.1 tiene la carga de reserva activa y la desactiva al llegar al
+    # objetivo. Sin carga de reserva activa no hace nada más que esa lectura.
+    scheduler.add_job(
+        func=_run_reserve_release_job,
+        trigger=IntervalTrigger(minutes=RESERVE_RELEASE_INTERVAL_MIN, timezone=timezone),
+        args=[cfg],
+        id="reserve_release",
+        name=f"Liberación de la carga de reserva (cada {RESERVE_RELEASE_INTERVAL_MIN} min)",
+        misfire_grace_time=120,
+        max_instances=1,
+        coalesce=True,
+        replace_existing=True,
+    )
+
     # Control de corriente máxima de carga: ajusta los amperios al mínimo necesario
     # (menos calor) garantizando llegar al tope a tiempo (valle de red / ventana solar).
     if cfg.charge_current.enabled:
@@ -324,6 +339,18 @@ def _run_charge_current_job(cfg: AppConfig) -> None:
         run_charge_current_controller(cfg)
     except Exception as e:
         logger.exception(f"Scheduler: error inesperado en el control de corriente de carga: {e}")
+
+
+RESERVE_RELEASE_INTERVAL_MIN = 5
+
+
+def _run_reserve_release_job(cfg: AppConfig) -> None:
+    """Liberación de la carga de reserva (v2.09) — llamado cada pocos minutos."""
+    from app.main import run_reserve_release
+    try:
+        run_reserve_release(cfg)
+    except Exception as e:
+        logger.exception(f"Scheduler: error inesperado liberando la carga de reserva: {e}")
 
 
 def _run_backup_watch_job(cfg: AppConfig) -> None:
