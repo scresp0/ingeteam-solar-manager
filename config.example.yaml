@@ -143,6 +143,10 @@ charging:
   horizon_days: 4                     # días que mira la decisión, el del tramo valle incluido
   risk_factor_step_per_day: 0.15      # pesimismo extra por día de distancia (tope rf = 1 → p10)
   battery_roundtrip_efficiency: 0.9   # red → batería → casa: lo que haya que reponer de red cuesta ÷ esto
+  # v2.07 — día nublado: si p50 del día / cielo despejado < umbral, se usa p10 para ese día.
+  # Cielo despejado = p90 diario más alto de los últimos clear_sky_window_days días. 0 = desactivado.
+  cloudy_clarity_threshold: 0.5
+  clear_sky_window_days: 20
 
 # -----------------------------------------------------------------------------
 # Corriente máxima de carga (control dinámico para reducir calor)

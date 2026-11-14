@@ -47,6 +47,7 @@ from app.storage import (
     write_charge_current,
     get_avg_night_consumption, get_avg_post_valley_consumption, get_avg_daily_consumption,
     get_dynamic_risk_factor, get_dynamic_solar_bias, get_house_power_profile,
+    get_clear_sky_reference,
     get_last_real_solar_date, get_production_window_end_hour, StorageError,
 )
 
@@ -257,6 +258,25 @@ def _collect_decision_inputs(
             f"(config — menos de {cfg.charging.solar_bias_min_days_in_window} días en InfluxDB)"
         )
 
+    # 4b. Referencia de cielo despejado para la regla del día nublado (v2.07):
+    # p90 diario más alto del histórico y de los días del horizonte.
+    clear_sky = None
+    if cfg.charging.cloudy_clarity_threshold > 0:
+        stored = get_clear_sky_reference(
+            cfg.influxdb, window_days=cfg.charging.clear_sky_window_days)
+        horizon_p90 = max((sd.totals().p90 for sd in solar_days), default=0.0)
+        clear_sky = max(stored or 0.0, horizon_p90) or None
+        if clear_sky:
+            clarity = " · ".join(
+                f"{sd.day.strftime('%d/%m')} {sd.totals().p50 / clear_sky:.2f}"
+                for sd in solar_days)
+            logger.info(
+                f"Cielo despejado: {clear_sky} kWh "
+                f"({'histórico ' + str(stored) if stored else 'sin histórico'}, "
+                f"{cfg.charging.clear_sky_window_days}d) · claridad prevista {clarity} "
+                f"· nublado < {cfg.charging.cloudy_clarity_threshold}"
+            )
+
     # 5. Construir input compartido por ambas decisiones
     inp = DecisionInput(
         forecast_day1=forecast_day1,
@@ -276,6 +296,8 @@ def _collect_decision_inputs(
         solar_days=solar_days,
         risk_factor_step_per_day=cfg.charging.risk_factor_step_per_day,
         battery_roundtrip_efficiency=cfg.charging.battery_roundtrip_efficiency,
+        clear_sky_kwh=clear_sky,
+        cloudy_clarity_threshold=cfg.charging.cloudy_clarity_threshold,
     )
 
     return inp, state, intervals_day1

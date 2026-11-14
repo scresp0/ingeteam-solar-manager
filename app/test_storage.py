@@ -444,6 +444,30 @@ def test_write_charge_current():
     check("verified=False se registra", puntos[0]["fields"]["verified"], False)
 
 
+def test_clear_sky_reference():
+    print("\n=== get_clear_sky_reference: p90 diario más alto (v2.07) ===")
+    pedidos = []
+
+    def q(cfg, flux):
+        pedidos.append(flux)
+        return tabla([_Rec(value=24.7), _Rec(value=27.4), _Rec(value=None)])
+
+    with con_query(q):
+        check("máximo de los p90", storage.get_clear_sky_reference(CFG, 20), 27.4)
+    check("consulta ciclo_carga.forecast_p90_kwh en la ventana",
+          "forecast_p90_kwh" in pedidos[-1] and "-20d" in pedidos[-1], True)
+    with con_query(lambda cfg, flux: tabla([])):
+        check("sin datos → None", storage.get_clear_sky_reference(CFG, 20), None)
+    with con_query(lambda cfg, flux: tabla([_Rec(value=0.0)])):
+        check("solo ceros (Solcast caído) → None", storage.get_clear_sky_reference(CFG, 20), None)
+
+    def boom(cfg, flux):
+        raise RuntimeError("influx caído")
+    with con_query(boom):
+        check("fallo de consulta → None", storage.get_clear_sky_reference(CFG, 20), None)
+    check("InfluxDB deshabilitado → None", storage.get_clear_sky_reference(CFG_OFF, 20), None)
+
+
 def main():
     test_avg_field()
     test_join_forecast_real()
@@ -451,6 +475,7 @@ def main():
     test_solar_bias()
     test_house_profile()
     test_last_real_solar_date()
+    test_clear_sky_reference()
     test_write_daily_stats()
     test_write_charge_current()
 
