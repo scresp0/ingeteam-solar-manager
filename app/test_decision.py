@@ -303,6 +303,41 @@ except ValueError:
 # ---------------------------------------------------------------------------
 # Log
 # ---------------------------------------------------------------------------
+# Día nublado (v2.07): claridad = p50 / cielo despejado < umbral → rf = 1 (p10)
+# ---------------------------------------------------------------------------
+
+print("\n=== día nublado ===")
+CLOUDY = dict(clear_sky_kwh=27.4, cloudy_clarity_threshold=0.5)
+# 13/11: p10 3.42 / p50 10.55 → claridad 0.38 → nublado
+NOV13 = (3.42, 10.55, 21.19)
+inp = make_inp(SUN_2355, 40, [NOV13, MEDIUM], **CLOUDY)
+check("día nublado → solar efectiva = p10 · calibración",
+      abs(_day_solar(inp, 0) - 3.42 * 0.888) < 0.01, _day_solar(inp, 0))
+base = make_inp(SUN_2355, 40, [NOV13, MEDIUM])
+check("sin referencia → como antes (mezcla con risk_factor)",
+      abs(_day_solar(base, 0) - (3.42 * 0.315 + 10.55 * 0.685) * 0.888) < 0.01, _day_solar(base, 0))
+off = make_inp(SUN_2355, 40, [NOV13, MEDIUM], clear_sky_kwh=27.4, cloudy_clarity_threshold=0.0)
+check("umbral 0 → regla desactivada", abs(_day_solar(off, 0) - _day_solar(base, 0)) < 1e-9)
+c_on, _ = decide(inp)
+c_off, _ = decide(base)
+check("nublado → objetivo de carga más alto",
+      c_on.charge_needed and c_on.target_soc_pct > c_off.target_soc_pct,
+      (c_on.target_soc_pct, c_off.target_soc_pct))
+
+sunny = make_inp(SUN_2355, 40, [(25.0, 27.0, 27.4)], **CLOUDY)
+check("día claro (claridad 0.99) → mezcla con risk_factor",
+      abs(_day_solar(sunny, 0) - (25.0 * 0.315 + 27.0 * 0.685) * 0.888) < 0.01, _day_solar(sunny, 0))
+
+CLEAR = (20.0, 26.0, 27.0)
+far = make_inp(SUN_2355, 40, [CLEAR, CLEAR, NOV13], **CLOUDY)
+check("la regla se aplica también a un día lejano del horizonte",
+      abs(_day_solar(far, 2) - 3.42 * 0.888) < 0.01, _day_solar(far, 2))
+check("y no a los días claros de ese horizonte",
+      abs(_day_solar(far, 0) - (20.0 * 0.315 + 26.0 * 0.685) * 0.888) < 0.01, _day_solar(far, 0))
+s_ = decision_summary(inp, *decide(inp))
+check("el resumen marca el día nublado", "claridad 0.39 (nublado → p10)" in s_, s_)
+
+# ---------------------------------------------------------------------------
 
 print("\n=== one-liners y resumen ===")
 inp = make_inp(lun, 40, [POOR, MEDIUM, MEDIUM, MEDIUM])

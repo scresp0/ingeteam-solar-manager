@@ -628,6 +628,40 @@ def get_dynamic_risk_factor(
         return None
 
 
+def get_clear_sky_reference(cfg: InfluxDBConfig, window_days: int = 20) -> float | None:
+    """
+    Referencia de cielo despejado: el p90 diario más alto de la previsión
+    guardada por el ciclo (`ciclo_carga.forecast_p90_kwh`) en los últimos
+    `window_days` días. Con ella se mide la claridad prevista de un día
+    (p50 / referencia) para la regla del día nublado (v2.07).
+
+    Devuelve None si InfluxDB no está habilitado, no hay datos o la consulta falla.
+    """
+    if not cfg.enabled:
+        return None
+
+    query = f"""
+from(bucket: "{cfg.bucket}")
+  |> range(start: -{window_days}d)
+  |> filter(fn: (r) => r._measurement == "ciclo_carga" and r._field == "forecast_p90_kwh")
+  |> max()
+"""
+    try:
+        tables = _query(cfg, query, cache=True)
+        values = [rec.get_value() for table in tables for rec in table.records
+                  if rec.get_value() is not None]
+        ref = max(values) if values else None
+        if not ref or ref <= 0:
+            return None
+        return round(float(ref), 2)
+
+    except ImportError:
+        raise StorageError("influxdb-client no está instalado.")
+    except Exception as e:
+        logger.warning(f"No se pudo consultar la referencia de cielo despejado: {e}")
+        return None
+
+
 def get_dynamic_solar_bias(
     cfg: InfluxDBConfig,
     window_days: int = 30,

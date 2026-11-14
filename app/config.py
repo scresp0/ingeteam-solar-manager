@@ -188,6 +188,12 @@ class ChargingConfig(BaseModel):
     # v2.0 — rendimiento red → batería → casa. Decide si compensa usar la batería
     # en un tramo valle: lo que haya que reponer después de red cuesta ÷ esto.
     battery_roundtrip_efficiency: float = Field(default=0.9, gt=0.5, le=1.0)
+    # v2.07 — día nublado: si p50 del día / referencia de cielo despejado <
+    # umbral, la decisión usa p10 (rf = 1) para ese día. La referencia es el
+    # p90 diario más alto de los últimos clear_sky_window_days días (y del
+    # horizonte). 0 = regla desactivada.
+    cloudy_clarity_threshold: float = Field(default=0.5, ge=0.0, le=1.0)
+    clear_sky_window_days: int = Field(default=20, ge=7)
 
     @field_validator("max_soc_pct")
     @classmethod

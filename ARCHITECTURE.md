@@ -168,6 +168,11 @@ si es valle.
 - solar efectiva = `(p10·rf_k + p50·(1−rf_k)) · solar_bias_factor`, con
   `rf_k = min(1, risk_factor + k · risk_factor_step_per_day)` para el día k (0 = el del
   tramo): la previsión se hace más pesimista con la distancia;
+- **día nublado (v2.07):** si la claridad prevista del día k, `p50_k / cielo_despejado`,
+  queda por debajo de `cloudy_clarity_threshold` (0,5), `rf_k = 1` → `p10 · solar_bias_factor`.
+  `cielo_despejado` = p90 diario más alto de `ciclo_carga.forecast_p90_kwh` en los últimos
+  `clear_sky_window_days` (20) días y de los días del horizonte
+  (`storage.get_clear_sky_reference`, `main._collect_decision_inputs`);
 - consumo de la casa plano: `night_consumption / 8` por hora de 00 a 08 y
   `(daily − night) / 16` de 08 a 24.
 
@@ -178,6 +183,22 @@ pasadas las 08:00 ya no hay carga barata que corrija un día peor que el medio. 
 del 2026-11-12: p50 14,89 / p10 4,81, rf 0,35, factor 0,872 → esperada 12,98 kWh,
 efectiva 9,89 kWh. El factor de calibración corrige el sesgo medio; el `risk_factor`, la
 dispersión hacia el p10.
+
+**Por qué la regla del día nublado (v2.07).** Medido el 2026-11-14 sobre 74 días
+(1-sep–13-nov, previsión de las 23:55 frente a `real_kwh`): en días soleados (claridad
+≥ 0,8, 45 días) real/p50 ≈ 0,95 y la mezcla óptima p10/p50 ≈ 0,25; en nublados (< 0,5,
+13 días) real/p50 ≈ 0,67 y la mezcla óptima ≈ 0,65. Los dinámicos son medias de 30/20
+días dominadas por días de sol (rf ≈ 0,33), así que aplicaban a un día nublado el
+pesimismo de uno soleado: la solar efectiva se pasó de la real en **9 de 13** días
+nublados (máx. 2,1 kWh). Con la regla, 1 de 13 (0,9 kWh). El umbral no es delicado
+(0,4/0,5/0,6 dan lo mismo). Calibrar rf y bias por separado para cada clase no mejoró
+nada (muestra pequeña), y sacar los días nublados de los dinámicos empeoró los no
+nublados (de 4 a 6 sobreestimados), así que los dinámicos no cambian. El coste —cargar
+de red en valle 0,4–3,7 kWh más esos días— en invierno es casi solo el rendimiento: un
+día nublado no llena la batería y esa energía no desplaza sol. Se aplica todo el año
+(en verano casi ningún día baja de 0,5). Si InfluxDB falla, la referencia sale solo
+del horizonte; si todo él es nublado, la claridad ronda 1 y la regla no actúa (=
+comportamiento previo).
 
 **El mínimo y el margen.** Todo se cuenta en energía absoluta con el mínimo como suelo
 (`min_soc_pct` leído del inversor): con SOC 35 % y mínimo 30 % la decisión trabaja con un
@@ -893,6 +914,8 @@ difiere).
 | `horizon_days` | int `[1,7]` | 4 | v2.00 — días que mira `decide`, el del tramo incluido. |
 | `risk_factor_step_per_day` | float `[0,1]` | 0.15 | v2.00 — se suma al risk factor por cada día de distancia (tope 1 = p10 puro). |
 | `battery_roundtrip_efficiency` | float `(0.5,1]` | 0.9 | v2.00 — rendimiento red → batería → casa. Lo que haya que reponer de red cuesta ÷ esto; inclina hacia bloquear cuando el sol no repondrá lo usado. Pendiente de medir con `battery_charge_kwh`/`battery_discharge_kwh` de `solar_media_hora`. |
+| `cloudy_clarity_threshold` | float `[0,1]` | 0.5 | v2.07 — si `p50` del día / referencia de cielo despejado queda por debajo, la decisión usa p10 (rf = 1) para ese día. 0 = desactivado. |
+| `clear_sky_window_days` | int `≥ 7` | 20 | v2.07 — la referencia de cielo despejado es el p90 diario más alto de `ciclo_carga` en estos días (y del horizonte). |
 
 **Validador cruzado `windows_must_cover_min_days`:** para los cuatro pares,
 `window_days ≥ min_days_in_window`. Con la ventana más corta que el mínimo, el contador

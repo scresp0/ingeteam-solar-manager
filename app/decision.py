@@ -23,6 +23,8 @@ ejecuta (noche 00:00–08:00 de un laborable, o el día entero si es valle).
          ahora y ahorrarse las pérdidas y el ciclo.
      La previsión se hace más pesimista con la distancia:
      rf del día k = risk_factor + k · risk_factor_step_per_day (tope 1 = p10).
+     Día nublado (p50 del día / clear_sky_kwh < cloudy_clarity_threshold,
+     v2.07): rf = 1, es decir p10 · solar_bias_factor.
 
 is_valley_day(d, weekend_days, holidays) → bool
 operating_day(now, weekend_days, holidays) → date   (día del tramo a decidir)
@@ -105,6 +107,10 @@ class DecisionInput:
     solar_days: list = field(default_factory=list)   # [DaySolar], el 1º = día del tramo
     risk_factor_step_per_day: float = 0.15
     battery_roundtrip_efficiency: float = 0.9   # red → batería → casa
+    # v2.07 — día nublado: si p50 del día / clear_sky_kwh < umbral, rf = 1 (p10).
+    # Umbral 0 o referencia None = regla desactivada.
+    clear_sky_kwh: Optional[float] = None
+    cloudy_clarity_threshold: float = 0.0
 
     @property
     def forecast(self) -> SolarForecast:
@@ -195,7 +201,24 @@ def operating_day(now: datetime, weekend_days: list, holidays: list) -> date:
     return d + timedelta(days=1)
 
 
+def _clarity(inp: DecisionInput, k: int) -> Optional[float]:
+    """Claridad prevista del día k: p50 del día / referencia de cielo despejado.
+    None si la regla del día nublado no aplica (sin referencia o sin ese día)."""
+    if not inp.clear_sky_kwh or inp.clear_sky_kwh <= 0 or k >= len(inp.solar_days):
+        return None
+    return sum(s[2] for s in inp.solar_days[k].slots) / inp.clear_sky_kwh
+
+
+def _is_cloudy(inp: DecisionInput, k: int) -> bool:
+    c = _clarity(inp, k)
+    return c is not None and c < inp.cloudy_clarity_threshold
+
+
 def _rf(inp: DecisionInput, k: int) -> float:
+    """En un día nublado la realidad cae cerca de p10 y la media dinámica
+    (dominada por días de sol) se queda corta: se usa p10 (v2.07)."""
+    if _is_cloudy(inp, k):
+        return 1.0
     return min(1.0, inp.risk_factor + inp.risk_factor_step_per_day * k)
 
 
@@ -422,9 +445,13 @@ def decision_summary(inp: DecisionInput, charge: ChargeDecision,
         f"  Consumo noche / día            : {inp.night_consumption_kwh} / "
         f"{round(inp.daily_consumption_kwh - inp.night_consumption_kwh, 2)} kWh",
     ]
-    for d, v, rf, solar in p.days:
+    for k, (d, v, rf, solar) in enumerate(p.days):
+        c = _clarity(inp, k)
+        tag = ""
+        if c is not None:
+            tag = f" · claridad {c:.2f}" + (" (nublado → p10)" if _is_cloudy(inp, k) else "")
         lines.append(f"  {_DIAS[d.weekday()]} {d.strftime('%d/%m')} {'valle  ' if v else 'laboral'}"
-                     f"         : rf {rf} · solar efectiva {solar} kWh")
+                     f"         : rf {rf} · solar efectiva {solar} kWh{tag}")
     lines += [
         f"  Necesario a las 08:00          : {_pct_kwh(p.reserve, cap)}"
         + (" (tope)" if p.clamped else ""),

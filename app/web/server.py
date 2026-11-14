@@ -88,6 +88,8 @@ _EDITABLE_FIELDS: dict[str, dict[str, tuple[str, str | None]]] = {
         "horizon_days":                         ("int",  None),
         "risk_factor_step_per_day":             ("float", None),
         "battery_roundtrip_efficiency":         ("float", None),
+        "cloudy_clarity_threshold":             ("float", None),
+        "clear_sky_window_days":                ("int",  None),
     },
     "charge_current": {
         "enabled":                          ("bool",  None),
