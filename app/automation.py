@@ -848,6 +848,84 @@ def set_charge_current(cfg: InverterConfig, amps: int, dry_run: bool = False) ->
 
 
 # ---------------------------------------------------------------------------
+# SOC Min / SOC Recovery (6.3 Parámetros Autoconsumo) — v2.08
+# ---------------------------------------------------------------------------
+# Verificado en vivo el 2026-11-14 (firmware ABH1007AG): la sección es
+# «6.3- Parámetros Autoconsumo» y las filas, inputs con estas etiquetas.
+LABEL_SECTION_SELF_CONSUMPTION = "6.3- Parámetros Autoconsumo"
+LABEL_SOC_MIN = "SOC Min: Paro de la descarga de la batería en Autoconsumo"
+LABEL_SOC_RECOVERY = "SOC Recovery: Reinicio de la descarga de la batería en Autoconsumo"
+
+
+def _navigate_to_self_consumption(page: Page) -> None:
+    """Navega a Configuración → Ajustes avanzados → 6.3 y pulsa Leer."""
+    _open_ajustes_avanzados(page)
+    page.locator(f"text={LABEL_SECTION_SELF_CONSUMPTION}").first.click()
+    page.wait_for_load_state("networkidle")
+    page.wait_for_timeout(1000)
+    page.locator("button.btn-success").click()   # Leer
+    page.wait_for_load_state("networkidle")
+    page.wait_for_timeout(2000)
+    logger.debug("En pantalla 6.3 Parámetros Autoconsumo")
+
+
+@_serialize_web
+def set_min_soc(cfg: InverterConfig, min_pct: int, recovery_pct: int,
+                dry_run: bool = False) -> None:
+    """
+    Escribe SOC Min y SOC Recovery (sección 6.3) en una sola escritura.
+
+    Solo escribe; la verificación read-back la hace el caller por MODBUS
+    (40126 / 40131). Con dry_run navega y rellena pero NO pulsa Escribir.
+    """
+    if not 0 < min_pct < recovery_pct <= 100:
+        raise AutomationError(
+            f"Valores inválidos: SOC Min {min_pct}% / SOC Recovery {recovery_pct}%")
+    logger.info(f"{'[DRY RUN] ' if dry_run else ''}Configurando SOC Min {min_pct}% "
+                f"(SOC Recovery {recovery_pct}%)")
+
+    with _browser_page(cfg) as page:
+        try:
+            _login(page, cfg)
+            _navigate_to_self_consumption(page)
+            _read_current_values(page)
+            for label in (LABEL_SOC_MIN, LABEL_SOC_RECOVERY):
+                if page.locator("table tr").filter(has_text=label).count() == 0:
+                    raise AutomationError(f"No se encuentra la fila '{label}' en 6.3")
+            _set_input_by_exact_label(page, LABEL_SOC_MIN, str(min_pct))
+            _set_input_by_exact_label(page, LABEL_SOC_RECOVERY, str(recovery_pct))
+
+            if dry_run:
+                logger.info("[DRY RUN] SOC Min rellenado — NO se pulsa Escribir")
+            else:
+                with page.expect_response(lambda r: "/inverter/holding/write/" in r.url,
+                                          timeout=15000) as resp_info:
+                    _click_write(page)
+                # Esperar la respuesta de la escritura antes de cerrar el navegador:
+                # sin esto, 2 de 3 escrituras de prueba (2026-11-14) no llegaron al
+                # inversor y no dieron ningún error (_click_write solo espera a
+                # networkidle + 2 s). El caller verifica además por MODBUS.
+                resp = resp_info.value
+                try:
+                    results = resp.json().get("result", [])
+                except Exception:
+                    results = []
+                if resp.status != 200 or not results or not all(r.get("success") for r in results):
+                    raise AutomationError(
+                        f"El inversor rechazó la escritura de SOC Min: HTTP {resp.status} "
+                        f"{resp.text()[:300]}")
+                logger.info(f"SOC Min escrito: {min_pct}% (SOC Recovery {recovery_pct}%) — "
+                            f"confirmado por el inversor")
+
+        except PlaywrightTimeout as e:
+            raise AutomationError(f"Timeout en la interfaz web (6.3): {e}") from e
+        except AutomationError:
+            raise
+        except Exception as e:
+            raise AutomationError(f"Error inesperado configurando SOC Min: {e}") from e
+
+
+# ---------------------------------------------------------------------------
 # Lectura del estado real del inversor (sin escribir nada)
 # ---------------------------------------------------------------------------
 

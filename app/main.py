@@ -27,15 +27,17 @@ from pathlib import Path
 from app.version import VERSION
 from app.config import load_config, AppConfig
 from app.solcast import get_solar_days, get_day1_intervals, get_today_intervals, SolcastError
-from app.inverter import read_inverter_state, read_schedule_state, InverterError, InverterState
+from app.inverter import (
+    read_inverter_state, read_schedule_state, read_soc_min_levels, InverterError, InverterState,
+)
 from app.decision import (
     DecisionInput, DaySolar, decide, decision_summary, operating_day,
-    charge_oneliner, discharge_oneliner,
+    charge_oneliner, discharge_oneliner, backup_min_soc,
     SolarForecast, ChargeDecision, DischargeDecision,
 )
 from app.automation import (
     set_charge_schedule, set_discharge_schedule, AutomationError,
-    ScheduleState, set_charge_current, _load_schedule_state,
+    ScheduleState, set_charge_current, set_min_soc, _load_schedule_state,
     read_firmware_version, configure_active_profile,
 )
 from app.notifier import CycleEmailNotifier
@@ -303,6 +305,65 @@ def _collect_decision_inputs(
     return inp, state, intervals_day1
 
 
+def _apply_outage_reserve(cfg: AppConfig, logger: logging.Logger, inp: DecisionInput) -> None:
+    """SOC mínimo dinámico (v2.08, solo en el ciclo de las 23:55).
+
+    Fija SOC Min (y SOC Recovery = SOC Min + recovery_gap_pct) en el inversor
+    según si el día del tramo es nublado, ANTES de decidir, y deja en
+    `inp.min_soc_pct` el valor que queda realmente: así la carga de esa noche ya
+    cuenta con el mínimo nuevo. Un fallo no aborta el ciclo: se registra ERROR y
+    la decisión sigue con el mínimo leído del inversor.
+
+    Emite `[SOC MÍN] <antes>% → <después>% · motivo`, que notifier.py pinta en la
+    tabla ANTES/DESPUÉS del email."""
+    r = cfg.outage_reserve
+    if not r.enabled:
+        return
+    target = backup_min_soc(inp, r.base_min_soc_pct, r.cloudy_min_soc_pct)
+    if target is None:
+        logger.warning("[SOC MÍN] día del tramo sin clasificar (sin previsión o sin "
+                       "referencia de cielo despejado) — no se toca el SOC Min")
+        return
+    target = int(target)
+    recovery = target + r.recovery_gap_pct
+    clarity = sum(s[2] for s in inp.solar_days[0].slots) / inp.clear_sky_kwh
+    why = (f"día nublado (claridad {clarity:.2f} < {inp.cloudy_clarity_threshold})"
+           if target == r.cloudy_min_soc_pct and target != r.base_min_soc_pct
+           else f"día no nublado (claridad {clarity:.2f})")
+
+    levels = read_soc_min_levels(cfg.inverter)
+    if levels is None:
+        logger.error("[SOC MÍN] no se pudo leer SOC Min / SOC Recovery por MODBUS — no se toca")
+        return
+    before, before_rec = levels
+    if (before, before_rec) == (target, recovery):
+        logger.info(f"[SOC MÍN] {before}% → {target}% (sin cambios) · {why}")
+        inp.min_soc_pct = float(target)
+        return
+
+    dry = cfg.system.dry_run
+    try:
+        set_min_soc(cfg.inverter, target, recovery, dry_run=dry)
+    except AutomationError as e:
+        logger.error(f"[SOC MÍN] no se pudo escribir {target}% en el inversor: {e} "
+                     f"— la decisión sigue con {before}%")
+        return
+    if dry:
+        logger.info(f"[SOC MÍN] [DRY RUN] {before}% → {target}% · {why} (no escrito)")
+        return
+
+    after = read_soc_min_levels(cfg.inverter)
+    if after != (target, recovery):
+        logger.error(f"[SOC MÍN] verificación MODBUS fallida: se escribió "
+                     f"{target}%/{recovery}% y se lee {after}")
+        if after is not None:
+            inp.min_soc_pct = float(after[0])
+        return
+    inp.min_soc_pct = float(target)
+    logger.info(f"[SOC MÍN] {before}% → {target}% · {why} · SOC Recovery "
+                f"{before_rec}% → {recovery}% (verificado por MODBUS)")
+
+
 def _read_schedule_before(cfg: AppConfig, logger: logging.Logger) -> ScheduleState | None:
     """Lee config actual del inversor (6.3.1/6.3.2) y loguea estado ANTES."""
     schedule_before: ScheduleState | None = None
@@ -434,6 +495,7 @@ def _run(cfg: AppConfig, logger: logging.Logger, notifier: CycleEmailNotifier) -
         logger.info("Modo DRY RUN activo — no se modificará el inversor")
 
     inp, state, intervals_day1 = _collect_decision_inputs(cfg, logger)
+    _apply_outage_reserve(cfg, logger, inp)
 
     charge, discharge = decide(inp, dry_run=cfg.system.dry_run)
 

@@ -275,6 +275,13 @@ coste = red_en_tramo + (red_en_horas_caras_futuras − energía_final) / battery
 - Campos de salida con nombres de v1.x (InfluxDB, email, web): `energy_at_dawn_kwh` = energía al final del tramo (alba o medianoche), `valley_day_skip` = el día del tramo es valle. `DischargeDecision` añade `reserve_kwh` (= need), `energy_end_free_kwh`, `grid_saving_kwh`.
 - `battery_roundtrip_efficiency` (0.9) es un supuesto: medirlo con `battery_charge_kwh`/`battery_discharge_kwh` de `solar_media_hora`.
 
+### Reserva para cortes: SOC mínimo dinámico (v2.08, `outage_reserve` — detalle en ARCHITECTURE §3.7)
+- En un corte la batería sigue hasta **SOC Descx** (40127, sección 6.1, 10 %), no hasta SOC Min (40126, 6.3): la banda entre ambos es la reserva. No subir SOC Descx.
+- Con `outage_reserve.enabled`, el ciclo de las 23:55 (no los rechecks) fija SOC Min ANTES de decidir: `cloudy_min_soc_pct` (45) si el día del tramo es nublado (misma regla que §día nublado), `base_min_soc_pct` (30) si no. Sin previsión o sin referencia → no toca nada.
+- Escribe **SOC Min y SOC Recovery** (40131, histéresis, = Min + `recovery_gap_pct`, 3–5) juntos por Playwright en «6.3- Parámetros Autoconsumo» (`automation.set_min_soc`, etiquetas verificadas en vivo el 2026-11-14) y verifica por MODBUS (`inverter.read_soc_min_levels`). Fallo → ERROR y sigue con el mínimo leído. ⚠️ Espera la respuesta de `POST /inverter/holding/write/1` antes de cerrar el navegador: sin ello, 2 de 3 escrituras de prueba se perdieron en silencio.
+- **La app manda sobre SOC Min**: un cambio manual en el inversor se sobrescribe a las 23:55.
+- Log `[SOC MÍN] 30% → 45% · …` → fila «SOC mínimo (6.3)» en la tabla ANTES/DESPUÉS del email (`notifier._extract_soc_min_change`).
+
 ### Re-evaluación de la decisión (`run_recheck`)
 Un job por hora de `tariff.schedule_recheck_at` (producción: `"02:30"`) y otro por hora de `tariff.schedule_recheck_valley_at` (producción: `"16:00"`, v2.00), que **solo se ejecuta si hoy es día valle** (`scheduler._run_recheck_valley_job` comprueba el día al dispararse). Ambos campos aceptan string con comas, lista YAML o una hora; vacío = desactivado; formato inválido **rechaza el arranque**.
 - 02:30: capta el consumo nocturno real; el tramo es el mismo que el de las 23:55, todavía con ventana de carga.

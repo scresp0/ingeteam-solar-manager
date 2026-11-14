@@ -10,7 +10,7 @@ from unittest.mock import patch
 from app.decision import (
     DaySolar, DecisionInput, decide, decision_summary,
     charge_oneliner, discharge_oneliner,
-    is_valley_day, operating_day, reference_date, _day_solar, _plan,
+    is_valley_day, operating_day, reference_date, _day_solar, _plan, backup_min_soc,
 )
 
 # ---------------------------------------------------------------------------
@@ -336,6 +336,18 @@ check("y no a los días claros de ese horizonte",
       abs(_day_solar(far, 0) - (20.0 * 0.315 + 26.0 * 0.685) * 0.888) < 0.01, _day_solar(far, 0))
 s_ = decision_summary(inp, *decide(inp))
 check("el resumen marca el día nublado", "claridad 0.39 (nublado → p10)" in s_, s_)
+
+print("\n=== SOC mínimo dinámico (v2.08) ===")
+check("día del tramo nublado → mínimo alto", backup_min_soc(inp, 30, 45) == 45)
+check("día del tramo claro → mínimo normal", backup_min_soc(sunny, 30, 45) == 30)
+check("solo cuenta el día del tramo (lejanos nublados no suben)",
+      backup_min_soc(far, 30, 45) == 30)
+check("sin referencia de cielo despejado → None (no se toca)",
+      backup_min_soc(base, 30, 45) is None)
+caido = make_inp(SUN_2355, 40, [NOV13], **CLOUDY)
+caido.solar_days = [DaySolar(caido.solar_days[0].day, [])]
+check("Solcast caído (sin franjas) → None, no se confunde con nublado",
+      backup_min_soc(caido, 30, 45) is None)
 
 # ---------------------------------------------------------------------------
 

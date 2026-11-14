@@ -58,7 +58,7 @@ un `None` que fuerce la ruta segura, nunca un valor por defecto plausible. Ver
 | Fichero | Responsabilidad |
 |---|---|
 | `version.py` | `VERSION = "2.02"`. Formato `MAYOR.MM`: la menor siempre con dos dígitos (2.02, no 2.2; la 2.20 es otra versión). Las 1.x usaron la menor sin rellenar (1.99 → 1.100). Fuente de verdad del número de versión; se muestra en el log de arranque, en el HTML del dashboard y en `GET /api/version`. |
-| `config.py` | Modelos Pydantic de toda la configuración, carga de `config.yaml`, aplicación de overrides por variables de entorno y validadores cruzados. Incluye la detección de claves renombradas (`find_deprecated_config_keys`) y la recarga en caliente (`reload_config`/`apply_in_place`, §6.11). |
+| `config.py` | Modelos Pydantic de toda la configuración, carga de `config.yaml`, aplicación de overrides por variables de entorno y validadores cruzados. Incluye la detección de claves renombradas (`find_deprecated_config_keys`) y la recarga en caliente (`reload_config`/`apply_in_place`, §6.12). |
 | `main.py` | Orquestación. Contiene `run` (ciclo nocturno), `run_recheck` (re-evaluación), `backfill_solar_history`, `run_charge_current_controller` (control de corriente) y `main()` (arranque del proceso). |
 | `scheduler.py` | APScheduler `BlockingScheduler`: registra los jobs (ciclo nocturno, re-evaluaciones, backfill 00:30, control de corriente por intervalo, backup SCP) y maneja SIGTERM/SIGINT. `reschedule()` vuelve a registrarlos cuando la configuración se recarga en caliente. |
 | `decision.py` | Algoritmo puro, sin E/S: `decide` (v2.00), `operating_day`, `is_valley_day`, `reference_date`, `DaySolar` y los formateadores de log (`*_oneliner`, `decision_summary`). |
@@ -443,6 +443,58 @@ Se emiten dos líneas de log INFO que la web y el email parsean:
 
 `[DESPUÉS]` refleja la **intención** para la carga (6.3.1 no tiene read-back); para la
 descarga sí hay verificación real (`_verify_discharge_written`).
+
+### 3.7 Reserva para cortes: SOC mínimo dinámico — `_apply_outage_reserve` (v2.08)
+
+**Qué gobierna la reserva.** Leído del mapa del inversor (`GET /inverter/map/1`) y
+comprobado en su web el 2026-11-14:
+
+| Registro | Sección web | Parámetro | Valor en producción |
+|---|---|---|---|
+| 40126 | 6.3 Parámetros Autoconsumo | **SOC Min**: paro de la descarga en autoconsumo | 30 % |
+| 40131 | 6.3 Parámetros Autoconsumo | **SOC Recovery**: reinicio de la descarga en autoconsumo (histéresis) | 33 % |
+| 40127 | 6.1 Niveles de SOC | **SOC Descx**: paro del suministro a cargas críticas en aislada y del Peak-Shaving | 10 % |
+| 40128 | 6.1 Niveles de SOC | SOC Recx: reinicio del suministro en aislada | 15 % |
+
+En un corte la batería alimenta la casa (entera en la salida de respaldo) hasta
+**SOC Descx**, no hasta SOC Min: la banda SOC Min → SOC Descx es la reserva que el uso
+normal no toca. Con 21,8 kWh: 30 % → 4,4 kWh (≈ 9–13 h de consumo medio); 45 % →
+7,6 kWh. *Según las etiquetas del inversor; no se ha visto en un corte real.* No subir
+SOC Descx: reduciría la reserva.
+
+**Regla.** En el ciclo de las 23:55 (no en `run_recheck`), antes de `decide`:
+`decision.backup_min_soc(inp, base, cloudy)` devuelve `cloudy_min_soc_pct` (45) si el día
+del tramo es nublado (la misma `_is_cloudy` de la regla del día nublado, §3.1) y
+`base_min_soc_pct` (30) si no; `None` si no se puede clasificar (sin franjas de Solcast o
+sin referencia de cielo despejado) → no se toca el inversor. Solo el día del tramo
+(elección del usuario frente a «2 de 3 días»: reacciona antes, sube y baja más; en el
+histórico sep–nov, 13 de 73 días con mínimo alto y 6 subidas).
+
+**Escritura.** `inverter.read_soc_min_levels` lee 40126–40131 por MODBUS; si difieren de
+(SOC Min, SOC Min + `recovery_gap_pct`), `automation.set_min_soc` escribe **los dos** en
+6.3 en una sola escritura (Recovery debe quedar 3–5 puntos por encima de Min, indicación
+del usuario) y se verifica releyendo por MODBUS. ⚠️ `set_min_soc` espera la respuesta de
+`POST /inverter/holding/write/1` (`success` por registro) antes de cerrar el navegador:
+en la prueba en vivo del 2026-11-14, sin esa espera 2 de 3 escrituras no llegaron al
+inversor sin dar error (`_click_write` solo espera a `networkidle` + 2 s; las demás
+escrituras web aún dependen de eso y de su read-back). `inp.min_soc_pct` toma el valor que
+queda realmente, así que la carga de esa misma noche ya cuenta con el mínimo nuevo.
+Fallo de lectura, escritura o verificación → `ERROR` y la decisión sigue con el mínimo
+leído; nunca aborta el ciclo. Las revisiones (02:30, 16:00) leen el mínimo del inversor
+como siempre.
+
+**Efectos.** Al subirlo con el SOC por debajo, la batería deja de descargar al momento
+(de noche, la casa tira de red en valle) y, en un laborable, la decisión carga en valle
+hasta el nuevo mínimo + margen. En un día valle la decisión nunca carga: el SOC se queda
+donde está hasta que el sol lo suba. Lo cargado de más no se pierde: al volver a 30 % se
+usa en horas caras (coste ≈ el rendimiento, ~10 %). Peak-Shaving usa la banda SOC Min →
+SOC Descx, que crece. **Con `enabled` la app manda sobre SOC Min**: un cambio manual en el
+inversor se sobrescribe a las 23:55; `charging.min_soc_pct` sigue siendo solo el
+fallback si falla la lectura.
+
+Log: `[SOC MÍN] 30% → 45% · día nublado (claridad 0.28 < 0.5) · SOC Recovery 33% → 48%
+(verificado por MODBUS)`; `notifier` lo pinta como fila «SOC mínimo (6.3)» de la tabla
+ANTES/DESPUÉS.
 
 ---
 
@@ -1016,7 +1068,16 @@ Ver sección 5 para el detalle funcional.
 | `retention` | int `≥ 1` | 7 | Backups a mantener en el remoto. |
 | `timeout_seconds` | int `≥ 30` | 600 | Timeout de `scp`/`ssh`. |
 
-### 6.10 Jerarquía de configuración
+### 6.10 `outage_reserve` (v2.08 — SOC mínimo dinámico)
+
+| Clave | Tipo / rango | Defecto | Significado |
+|---|---|---|---|
+| `enabled` | bool | `false` | Fija SOC Min del inversor en el ciclo de las 23:55 (§3.7). Exige `charging.cloudy_clarity_threshold > 0`. |
+| `base_min_soc_pct` | int `[5,95]` | 30 | SOC Min los días no nublados. |
+| `cloudy_min_soc_pct` | int `[5,95]`, `≥ base` | 45 | SOC Min si el día del tramo es nublado. `+ recovery_gap_pct` debe quedar por debajo de `charging.max_soc_pct`. |
+| `recovery_gap_pct` | int `[3,5]` | 3 | SOC Recovery = SOC Min + esto; se escribe con SOC Min. |
+
+### 6.11 Jerarquía de configuración
 
 `variables de entorno` > `config.yaml` > `defaults de Pydantic`. La tabla completa de
 overrides está en `_apply_env_overrides` (`config.py`); el email va anidado bajo
@@ -1026,7 +1087,7 @@ campos que están siendo sobrescritos por el entorno, para que la web los marque
 La ruta del fichero se resuelve así: argumento explícito → `CONFIG_PATH` →
 `/app/config.yaml` → `config.yaml` → `FileNotFoundError`.
 
-### 6.11 Recarga en caliente (v1.87)
+### 6.12 Recarga en caliente (v1.87)
 
 Un guardado desde la pestaña Configuración surte efecto en el proceso en marcha, sin
 `make restart`. `POST /api/config`, tras escribir el YAML, llama a `_hot_reload_config()`
@@ -1396,7 +1457,7 @@ risk factor usa `solar_kwh`, que es un campo original y acumula datos antes.
 El registro vive en `_register_jobs(scheduler, cfg, timezone)`, separado de
 `start_scheduler` para poder repetirlo: `reschedule(cfg)` hace `remove_all_jobs()` +
 `_register_jobs` sobre el scheduler vivo (guardado en `_SCHEDULER` al arrancar), que es
-como una recarga de configuración (§6.11) cambia horarios sin reiniciar. Borrar y
+como una recarga de configuración (§6.12) cambia horarios sin reiniciar. Borrar y
 registrar de nuevo, en vez de actualizar job a job, es lo que hace que desaparezcan los
 que dejan de aplicar: una hora de `schedule_recheck_at` que se quita, el backup que se
 deshabilita. Efecto secundario buscado: el job `charge_current` vuelve a entrar con su
@@ -1467,7 +1528,7 @@ measurement se queda corto.
 | `GET /api/charge_current_today` | — | Cambios de corriente registrados hoy. |
 | `GET /api/logs` | — | Últimas N líneas del fichero de log (lectura en streaming, sin cargar el fichero entero). |
 | `GET /api/config` | — | Config editable + `env_overrides` + `legacy_keys` + `default_keys` (claves ausentes del YAML, devueltas con el default del modelo). No expone secretos. |
-| `POST /api/config` | ✔ | Aplica cambios con `ruamel.yaml` (round-trip: preserva comentarios y orden), valida el YAML completo contra `AppConfig` antes de escribir; si falla, 400 sin tocar el fichero. Tras escribir, recarga la config en el proceso vivo y reprograma los jobs (§6.11): devuelve `reloaded`, `rescheduled` y `restart_required`. |
+| `POST /api/config` | ✔ | Aplica cambios con `ruamel.yaml` (round-trip: preserva comentarios y orden), valida el YAML completo contra `AppConfig` antes de escribir; si falla, 400 sin tocar el fichero. Tras escribir, recarga la config en el proceso vivo y reprograma los jobs (§6.12): devuelve `reloaded`, `rescheduled` y `restart_required`. |
 | `POST /api/cycle` | ✔ | Lanza `python -m app.run_cycle` como subproceso (`--write` si no es dry_run) y devuelve un `job_id`. |
 | `POST /api/run/{test}` | ✔ | Lanza uno de los 11 módulos permitidos (`app.test_*`, `app.diag_*`, `app.run_cycle`, `app.simulate_charge_current`). Las claves de la API son estables aunque el módulo detrás se renombre; `main` pasó a `cycle` en v1.84. |
 | `GET /api/stream/{job_id}` | — | SSE con la salida del job. |

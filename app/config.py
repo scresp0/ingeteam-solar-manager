@@ -328,6 +328,30 @@ class BackupConfig(BaseModel):
         return self
 
 
+class OutageReserveConfig(BaseModel):
+    """v2.08 — SOC mínimo dinámico como reserva para cortes de suministro.
+
+    En un corte la batería alimenta la casa hasta SOC Descx (6.1, 10 %), no
+    hasta SOC Min (6.3): la banda entre ambos es la reserva. Si el día del tramo
+    es nublado (regla de charging.cloudy_clarity_threshold), el ciclo de las 23:55
+    sube SOC Min a cloudy_min_soc_pct, porque el sol no la repondría; si no, lo
+    deja en base_min_soc_pct. SOC Recovery = SOC Min + recovery_gap_pct.
+    Con enabled la app manda sobre el SOC Min del inversor: un cambio manual se
+    sobrescribe a las 23:55."""
+    enabled: bool = False
+    base_min_soc_pct: int = Field(default=30, ge=5, le=95)
+    cloudy_min_soc_pct: int = Field(default=45, ge=5, le=95)
+    recovery_gap_pct: int = Field(default=3, ge=3, le=5)   # SOC Recovery = SOC Min + 3…5
+
+    @model_validator(mode="after")
+    def cloudy_above_base(self):
+        if self.cloudy_min_soc_pct < self.base_min_soc_pct:
+            raise ValueError(
+                f"outage_reserve.cloudy_min_soc_pct ({self.cloudy_min_soc_pct}) debe ser "
+                f">= base_min_soc_pct ({self.base_min_soc_pct})")
+        return self
+
+
 class EmailConfig(BaseModel):
     enabled: bool = True
     smtp_host: str = ""
@@ -378,6 +402,23 @@ class AppConfig(BaseModel):
     system: SystemConfig
     influxdb: InfluxDBConfig = InfluxDBConfig()
     backup: BackupConfig = BackupConfig()
+    outage_reserve: OutageReserveConfig = OutageReserveConfig()
+
+    @model_validator(mode="after")
+    def outage_reserve_coherent(self):
+        r = self.outage_reserve
+        if not r.enabled:
+            return self
+        if self.charging.cloudy_clarity_threshold <= 0:
+            raise ValueError(
+                "outage_reserve.enabled exige charging.cloudy_clarity_threshold > 0: "
+                "es la regla que decide si el día es nublado")
+        if r.cloudy_min_soc_pct + r.recovery_gap_pct >= self.charging.max_soc_pct:
+            raise ValueError(
+                f"outage_reserve.cloudy_min_soc_pct + recovery_gap_pct "
+                f"({r.cloudy_min_soc_pct + r.recovery_gap_pct}) debe ser menor que "
+                f"charging.max_soc_pct ({self.charging.max_soc_pct})")
+        return self
 
     @model_validator(mode="after")
     def balance_soc_reachable(self):

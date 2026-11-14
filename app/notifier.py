@@ -211,6 +211,16 @@ def _extract_config_change(log: str) -> tuple[str, str, str, str] | None:
     return None
 
 
+def _extract_soc_min_change(log: str) -> tuple[str, str] | None:
+    """(antes, después) de la línea `[SOC MÍN] 30% → 45% · …` de main.py (v2.08)."""
+    found = None
+    for line in log.splitlines():
+        m = re.search(r'\[SOC MÍN\] (?:\[DRY RUN\] )?(\d+)% → (\d+)%', line)
+        if m:
+            found = (f"{m.group(1)}%", f"{m.group(2)}%")
+    return found
+
+
 def _config_val_color(val: str) -> str:
     v = val.upper()
     if "ACTIVA" in v or "BLOQUEADA" in v:
@@ -226,6 +236,7 @@ def _render_config_change(log: str) -> str:
     if result is None:
         return ""
     antes_charge, antes_discharge, despues_charge, despues_discharge = result
+    soc_min = _extract_soc_min_change(log)
 
     def val_cell(v: str, border: bool = True) -> str:
         color = _config_val_color(v)
@@ -271,12 +282,22 @@ def _render_config_change(log: str) -> str:
         f'{val_cell(antes_charge)}{arrow_cell()}{val_cell(despues_charge)}'
         f'</tr>'
         f'<tr>'
-        f'<td style="padding:8px 14px;font-size:12.5px;color:{_C["text"]};">'
+        f'<td style="padding:8px 14px;font-size:12.5px;color:{_C["text"]};'
+        f'{"border-bottom:1px solid " + _C["border"] + ";" if soc_min else ""}">'
         f'Descarga (6.3.2)</td>'
-        f'{val_cell(antes_discharge, border=False)}{arrow_cell(border=False)}'
-        f'{val_cell(despues_discharge, border=False)}'
+        f'{val_cell(antes_discharge, border=bool(soc_min))}{arrow_cell(border=bool(soc_min))}'
+        f'{val_cell(despues_discharge, border=bool(soc_min))}'
         f'</tr>'
-        f'</table>'
+        + (
+            f'<tr>'
+            f'<td style="padding:8px 14px;font-size:12.5px;color:{_C["text"]};">'
+            f'SOC mínimo (6.3)</td>'
+            f'{val_cell(soc_min[0], border=False)}{arrow_cell(border=False)}'
+            f'{val_cell(soc_min[1], border=False)}'
+            f'</tr>'
+            if soc_min else ''
+        )
+        + '</table>'
     )
 
 

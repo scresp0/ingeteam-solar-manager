@@ -214,6 +214,18 @@ def _is_cloudy(inp: DecisionInput, k: int) -> bool:
     return c is not None and c < inp.cloudy_clarity_threshold
 
 
+def backup_min_soc(inp: DecisionInput, base_pct: float, cloudy_pct: float) -> Optional[float]:
+    """SOC mínimo que conviene para el tramo (v2.08): `cloudy_pct` si el día del
+    tramo es nublado (misma regla que _is_cloudy), `base_pct` si no.
+
+    Sube la reserva para cortes cuando el sol no la repondría. None si no se
+    puede clasificar el día (sin referencia de cielo despejado o sin previsión,
+    p. ej. Solcast caído): entonces no se toca el inversor."""
+    if not inp.solar_days or not inp.solar_days[0].slots or _clarity(inp, 0) is None:
+        return None
+    return cloudy_pct if _is_cloudy(inp, 0) else base_pct
+
+
 def _rf(inp: DecisionInput, k: int) -> float:
     """En un día nublado la realidad cae cerca de p10 y la media dinámica
     (dominada por días de sol) se queda corta: se usa p10 (v2.07)."""

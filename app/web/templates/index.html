@@ -1791,6 +1791,20 @@ const CONFIG_SCHEMA = [
           { key: 'solar_bias_min_days_in_window',        label: 'Solar bias · días válidos mín.',             type: 'number', min: 1, step: 1 },
         ],
       },
+      {
+        section: 'outage_reserve', title: 'Reserva para cortes (SOC mínimo dinámico)',
+        warn: 'Activado, la app manda sobre el SOC Min del inversor (6.3): un cambio manual allí se sobrescribe en el ciclo de las 23:55. En un corte la batería sigue hasta SOC Descx (6.1), así que la reserva es SOC Min − SOC Descx.',
+        fields: [
+          { key: 'enabled',            label: 'Activado',                       type: 'bool',
+            help: 'En el ciclo de las 23:55 fija el SOC Min del inversor según si el día del tramo es nublado (umbral de día nublado).' },
+          { key: 'base_min_soc_pct',   label: 'SOC Min normal (%)',             type: 'number', min: 5, max: 95, step: 1,
+            help: 'SOC Min los días que no son nublados.' },
+          { key: 'cloudy_min_soc_pct', label: 'SOC Min día nublado (%)',        type: 'number', min: 5, max: 95, step: 1,
+            help: 'SOC Min cuando el día del tramo es nublado: el sol no repondría la reserva si hubiera un corte.' },
+          { key: 'recovery_gap_pct',   label: 'Histéresis SOC Recovery (pts)', type: 'number', min: 3, max: 5, step: 1,
+            help: 'SOC Recovery (reinicio de la descarga) = SOC Min + este valor (3–5). Se escribe junto con SOC Min.' },
+        ],
+      },
     ],
   },
   {

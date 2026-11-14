@@ -214,6 +214,21 @@ charge_current:
   # balance_soc_pct_3: 99.5     # opcional: 3ª etapa, suelo a un cuarto (>= balance_soc_pct_2). Sin definir = no se aplica
 
 # -----------------------------------------------------------------------------
+# v2.08 — Reserva para cortes: SOC mínimo dinámico
+# En un corte la batería alimenta la casa hasta SOC Descx (6.1, p. ej. 10 %), no
+# hasta SOC Min (6.3): la banda SOC Min → SOC Descx es la reserva. Activado, el
+# ciclo de las 23:55 fija SOC Min según si el día del tramo es nublado (la regla
+# charging.cloudy_clarity_threshold, que debe ser > 0) y escribe SOC Recovery =
+# SOC Min + recovery_gap_pct. La app pasa a mandar sobre el SOC Min del inversor:
+# un cambio manual allí se sobrescribe a las 23:55.
+# -----------------------------------------------------------------------------
+outage_reserve:
+  enabled: false
+  base_min_soc_pct: 30      # SOC Min los días no nublados
+  cloudy_min_soc_pct: 45    # SOC Min si el día del tramo es nublado
+  recovery_gap_pct: 3       # SOC Recovery = SOC Min + esto (3–5)
+
+# -----------------------------------------------------------------------------
 # Sistema
 # -----------------------------------------------------------------------------
 system:

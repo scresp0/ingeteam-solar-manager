@@ -242,6 +242,19 @@ def test_tabla_configuracion():
     log = "\n".join(l for l in log.splitlines() if "[DESPUÉS]" not in l)
     check("sin línea [DESPUÉS] → None", _extract_config_change(log) is None)
 
+    # v2.08: la línea [SOC MÍN] de main añade una fila a la tabla.
+    log, _, _ = log_de_ciclo()
+    html = _render_config_change(log)
+    check("sin [SOC MÍN] no hay fila de SOC mínimo", "SOC mínimo" not in html)
+    for linea, antes, despues in (
+        ("[SOC MÍN] 30% → 45% · día nublado (claridad 0.28 < 0.5) · SOC Recovery 33% → 48% (verificado por MODBUS)", "30%", "45%"),
+        ("[SOC MÍN] 45% → 45% (sin cambios) · día nublado (claridad 0.14 < 0.5)", "45%", "45%"),
+        ("[SOC MÍN] [DRY RUN] 30% → 45% · día nublado (claridad 0.28) (no escrito)", "30%", "45%"),
+    ):
+        html = _render_config_change(log + "\n2026-11-14 23:55:01,000 INFO app.main — " + linea)
+        check(f"fila SOC mínimo {antes} → {despues}",
+              "SOC mínimo (6.3)" in html and f">{antes}</td>" in html and f">{despues}</td>" in html, linea)
+
 
 def test_html_completo():
     print("\n=== _build_html: el email que se envía ===")
