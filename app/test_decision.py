@@ -337,6 +337,24 @@ check("y no a los días claros de ese horizonte",
 s_ = decision_summary(inp, *decide(inp))
 check("el resumen marca el día nublado", "claridad 0.39 (nublado → p10)" in s_, s_)
 
+print("\n=== carga de reserva en día valle (v2.09) ===")
+SAT_1330 = datetime(2026, 11, 14, 13, 30)   # sábado, valle en curso
+res = make_inp(SAT_1330, 40, [NOV13, MEDIUM], min_soc_pct=45.0)
+c, d = decide(res)
+check("día valle con SOC bajo el mínimo → carga hasta el mínimo",
+      c.charge_needed and c.valley_reserve and c.target_soc_pct == 45.0, c)
+check("la descarga sigue su propio cálculo (no se fuerza a LIBRE)",
+      d.discharge_blocked == decide(make_inp(SAT_1330, 45, [NOV13, MEDIUM], min_soc_pct=45.0))[1].discharge_blocked, d)
+check("el one-liner lo marca como reserva", "reserva hasta SOC mín" in charge_oneliner(res, c),
+      charge_oneliner(res, c))
+c, _ = decide(make_inp(SAT_1330, 44.5, [NOV13, MEDIUM], min_soc_pct=45.0))
+check("1 punto por debajo (redondeo con SOC Min reteniendo) → no carga", not c.charge_needed, c)
+c, _ = decide(make_inp(SAT_1330, 50, [NOV13, MEDIUM], min_soc_pct=45.0))
+check("día valle con SOC sobre el mínimo → no carga", not c.charge_needed and not c.valley_reserve, c)
+c, _ = decide(make_inp(SUN_2355, 40, [NOV13, MEDIUM], min_soc_pct=45.0))
+check("noche laborable con SOC bajo el mínimo → carga normal, no de reserva",
+      c.charge_needed and not c.valley_reserve and c.target_soc_pct > 45.0, c)
+
 print("\n=== SOC mínimo dinámico (v2.08) ===")
 check("día del tramo nublado → mínimo alto", backup_min_soc(inp, 30, 45) == 45)
 check("día del tramo claro → mínimo normal", backup_min_soc(sunny, 30, 45) == 30)

@@ -70,6 +70,18 @@ def main():
     check("solo Prog 2 activa → activa", (s.charge_active, s.charge_soc_pct) == (True, 60), s)
     s = decode_schedule(regs(soc=85))
     check("desactivada → SOC 0 aunque 40120 tenga valor", (s.charge_active, s.charge_soc_pct) == (False, 0), s)
+    # v2.09 — carga de reserva de día valle: Prog 2 (S-D) hasta las 23:59 (40063)
+    r = regs(charge1=2, charge2=3, soc=45); r[62] = hhmm(23, 59)
+    s = decode_schedule(r)
+    check("Prog 2 S-D hasta 23:59 → carga de reserva (charge_all_day)",
+          (s.charge_active, s.charge_soc_pct, s.charge_all_day) == (True, 45, True), s)
+    check("charge_all_day no cuenta en la comparación (diag web vs MODBUS)",
+          s == ScheduleState(True, 45, False, True), s)
+    s = decode_schedule(regs(charge1=2, charge2=3, soc=60))
+    check("Prog 2 hasta 07:59 → carga normal", s.charge_all_day is False, s)
+    r = regs(soc=45); r[62] = hhmm(23, 59)
+    check("23:59 con Prog 2 desactivada (restos) → no es reserva",
+          decode_schedule(r).charge_all_day is False, decode_schedule(r))
 
     print("=== 6.3.2 descarga ===")
     s = decode_schedule(regs(disc1=2, disc2=3))

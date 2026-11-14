@@ -42,6 +42,7 @@ from app.automation import (
     ScheduleState, SCHEDULE_DISABLED, SCHEDULE_WEEKDAY, SCHEDULE_WEEKEND,
     DISC_WEEKDAY_ON_H, DISC_WEEKDAY_ON_M, DISC_WEEKDAY_OFF_H, DISC_WEEKDAY_OFF_M,
     DISC_WEEKEND_ON_H, DISC_WEEKEND_ON_M, DISC_WEEKEND_OFF_H, DISC_WEEKEND_OFF_M,
+    ALL_DAY_HOUR_OFF, ALL_DAY_MIN_OFF,
 )
 from app.config import InverterConfig
 from app.logger_reader import house_power_w
@@ -271,6 +272,7 @@ _SCHED_FIRST, _SCHED_COUNT = 58, 76          # bloque 40059–40134, una sola le
 _CHARGE_PROG1_MODE = (100, 5, 2)             # (dirección, bit inicial, nº de bits)
 _CHARGE_PROG2_MODE = (133, 1, 2)
 _CHARGE_SOC_1      = 119                     # 40120 SOC Grid 1 de 6.3.1
+_CHARGE_PROG2_OFF  = 62                      # 40063 Hora Off Prog 2 de 6.3.1 (hora·256+min)
 _DISC_PROG1_MODE   = (100, 10, 2)
 _DISC_PROG2_MODE   = (100, 12, 2)
 _DISC_PROG1_ON, _DISC_PROG1_OFF = 120, 121   # 40121 / 40122
@@ -297,6 +299,9 @@ def decode_schedule(regs: dict[int, int]) -> ScheduleState:
     charge_active = (_bits(regs, _CHARGE_PROG1_MODE) != SCHEDULE_DISABLED
                      or _bits(regs, _CHARGE_PROG2_MODE) != SCHEDULE_DISABLED)
     charge_soc = regs[_CHARGE_SOC_1] if charge_active else 0
+    # v2.09: carga de reserva de día valle = Prog 2 (S-D) activa hasta las 23:59
+    charge_all_day = (_bits(regs, _CHARGE_PROG2_MODE) == SCHEDULE_WEEKEND
+                      and _hhmm(regs[_CHARGE_PROG2_OFF]) == (ALL_DAY_HOUR_OFF, ALL_DAY_MIN_OFF))
 
     disc1, disc2 = _bits(regs, _DISC_PROG1_MODE), _bits(regs, _DISC_PROG2_MODE)
     if disc1 == SCHEDULE_DISABLED and disc2 == SCHEDULE_DISABLED:
@@ -321,6 +326,7 @@ def decode_schedule(regs: dict[int, int]) -> ScheduleState:
         charge_soc_pct=charge_soc,
         discharge_blocked=blocked,
         discharge_recognized=recognized,
+        charge_all_day=charge_all_day,
     )
 
 
@@ -348,7 +354,7 @@ def read_soc_min_levels(cfg: InverterConfig) -> tuple[int, int] | None:
         client.close()
 
 
-def read_schedule_state(cfg: InverterConfig) -> ScheduleState | None:
+def read_schedule_state(cfg: InverterConfig, quiet: bool = False) -> ScheduleState | None:
     """Lee 6.3.1 y 6.3.2 por MODBUS. None si falla (el caller fuerza la reescritura).
 
     Sustituye a `automation.read_inverter_schedule` (Playwright, ~25 s y una sesión
@@ -366,7 +372,7 @@ def read_schedule_state(cfg: InverterConfig) -> ScheduleState | None:
             raise InverterError(f"Error MODBUS al leer la programación: {result}")
         regs = dict(enumerate(result.registers, start=_SCHED_FIRST))
         state = decode_schedule(regs)
-        logger.info(
+        (logger.debug if quiet else logger.info)(
             f"Programación leída del inversor (MODBUS): "
             f"6.3.1 Carga={state.charge_str()} | 6.3.2 Descarga={state.discharge_str()}"
         )

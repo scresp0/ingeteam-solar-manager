@@ -47,7 +47,7 @@ import json
 import logging
 import threading
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
@@ -95,9 +95,15 @@ class ScheduleState:
     # bloqueo canónico) — p.ej. el horario invertido de versiones <=1.50. Fuerza
     # la reescritura aunque discharge_blocked coincida con la decisión.
     discharge_recognized: bool = True
+    # v2.09 — carga de reserva de día valle: Prog 2 (S-D) de 6.3.1 hasta las 23:59
+    # en vez de 07:59. Solo lo decodifica la lectura MODBUS; fuera de la comparación
+    # para que diag_automation (web vs MODBUS) no lo marque como discrepancia.
+    charge_all_day: bool = field(default=False, compare=False)
 
     def charge_str(self) -> str:
-        return f"ACTIVA (SOC {self.charge_soc_pct}%)" if self.charge_active else "DESACTIVADA"
+        if not self.charge_active:
+            return "DESACTIVADA"
+        return f"ACTIVA (SOC {self.charge_soc_pct}%" + (", hasta 23:59)" if self.charge_all_day else ")")
 
     def discharge_str(self) -> str:
         return "BLOQUEADA" if self.discharge_blocked else "LIBRE"
@@ -134,6 +140,9 @@ VALLEY_HOUR_ON  = 0
 VALLEY_MIN_ON   = 1
 VALLEY_HOUR_OFF = 7
 VALLEY_MIN_OFF  = 59
+# v2.09 — carga de reserva en día valle: Prog 2 (S-D) cubre el día entero
+ALL_DAY_HOUR_OFF = 23
+ALL_DAY_MIN_OFF  = 59
 
 # Valores del desplegable
 SCHEDULE_DISABLED = "0"  # Desactivado
@@ -281,6 +290,7 @@ def set_charge_schedule(
     target_soc_pct: float = 0.0,
     dry_run: bool = False,
     profile: Optional[LabelProfile] = None,
+    weekend_all_day: bool = False,
 ) -> None:
     """
     Configura la programación horaria de carga en la web del inversor.
@@ -289,6 +299,8 @@ def set_charge_schedule(
     Si charge_needed=True:
         Programación 1: Entre semana (L-V), SOC objetivo, 00:01 - 07:59
         Programación 2: Fin de semana (S-D), SOC objetivo, 00:01 - 07:59
+                        (00:01 - 23:59 con weekend_all_day: carga de reserva de
+                        un día valle hasta SOC Min, v2.09)
 
     Args:
         cfg:            configuración del inversor
@@ -329,13 +341,15 @@ def set_charge_schedule(
                 _set_input_by_exact_label(page, LABEL_SOC_2, str(soc))
                 _set_input_by_index(page, "Hora On",    1, str(VALLEY_HOUR_ON))
                 _set_input_by_index(page, "Minuto On",  1, str(VALLEY_MIN_ON))
-                _set_input_by_index(page, "Hora Off",   1, str(VALLEY_HOUR_OFF))
-                _set_input_by_index(page, "Minuto Off", 1, str(VALLEY_MIN_OFF))
+                _set_input_by_index(page, "Hora Off",   1,
+                                    str(ALL_DAY_HOUR_OFF if weekend_all_day else VALLEY_HOUR_OFF))
+                _set_input_by_index(page, "Minuto Off", 1,
+                                    str(ALL_DAY_MIN_OFF if weekend_all_day else VALLEY_MIN_OFF))
 
             if dry_run:
                 logger.info("[DRY RUN] Valores rellenados correctamente — NO se pulsa Escribir")
             else:
-                _click_write(page)
+                _click_write_confirmed(page, "6.3.1")
                 state = _load_schedule_state() or _ScheduleState()
                 state.charge_needed = charge_needed
                 state.target_soc_pct = soc
@@ -509,6 +523,27 @@ def _click_write(page: Page) -> None:
     page.screenshot(path="/app/logs/screenshot_after_write.png")
     logger.debug("Captura post-escritura guardada en /app/logs/screenshot_after_write.png")
     logger.debug("Escribir completado")
+
+
+def _click_write_confirmed(page: Page, what: str) -> None:
+    """Pulsa Escribir y espera la respuesta de `POST /inverter/holding/write/`
+    antes de devolver (y de que el caller cierre el navegador). Lanza
+    AutomationError si el inversor no confirma todos los registros.
+
+    Sin esta espera, en las pruebas en vivo del 2026-11-14 2 de 3 escrituras de
+    SOC Min no llegaron al inversor y no dieron ningún error: `_click_write` solo
+    espera a networkidle + 2 s."""
+    with page.expect_response(lambda r: "/inverter/holding/write/" in r.url,
+                              timeout=15000) as resp_info:
+        _click_write(page)
+    resp = resp_info.value
+    try:
+        results = resp.json().get("result", [])
+    except Exception:
+        results = []
+    if resp.status != 200 or not results or not all(r.get("success") for r in results):
+        raise AutomationError(
+            f"El inversor rechazó la escritura de {what}: HTTP {resp.status} {resp.text()[:300]}")
 
 
 # ---------------------------------------------------------------------------
@@ -898,22 +933,7 @@ def set_min_soc(cfg: InverterConfig, min_pct: int, recovery_pct: int,
             if dry_run:
                 logger.info("[DRY RUN] SOC Min rellenado — NO se pulsa Escribir")
             else:
-                with page.expect_response(lambda r: "/inverter/holding/write/" in r.url,
-                                          timeout=15000) as resp_info:
-                    _click_write(page)
-                # Esperar la respuesta de la escritura antes de cerrar el navegador:
-                # sin esto, 2 de 3 escrituras de prueba (2026-11-14) no llegaron al
-                # inversor y no dieron ningún error (_click_write solo espera a
-                # networkidle + 2 s). El caller verifica además por MODBUS.
-                resp = resp_info.value
-                try:
-                    results = resp.json().get("result", [])
-                except Exception:
-                    results = []
-                if resp.status != 200 or not results or not all(r.get("success") for r in results):
-                    raise AutomationError(
-                        f"El inversor rechazó la escritura de SOC Min: HTTP {resp.status} "
-                        f"{resp.text()[:300]}")
+                _click_write_confirmed(page, "SOC Min")   # el caller verifica además por MODBUS
                 logger.info(f"SOC Min escrito: {min_pct}% (SOC Recovery {recovery_pct}%) — "
                             f"confirmado por el inversor")
 
