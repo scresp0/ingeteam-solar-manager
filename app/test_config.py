@@ -315,6 +315,26 @@ def test_balance_cruzado(tmp):
           load_config(escribe_yaml(tmp, y_ok, "balance_ok.yaml")).charge_current.battery_balance)
 
 
+def test_reserva_cortes(tmp):
+    print("\n=== outage_reserve: SOC mínimo dinámico (v2.08) ===")
+    from app.config import OutageReserveConfig
+    r = OutageReserveConfig()
+    check("desactivado por defecto, 30/45, Recovery +3",
+          (r.enabled, r.base_min_soc_pct, r.cloudy_min_soc_pct, r.recovery_gap_pct) == (False, 30, 45, 3))
+    rechaza("cloudy < base", lambda: OutageReserveConfig(base_min_soc_pct=40, cloudy_min_soc_pct=30))
+    rechaza("histéresis de Recovery < 3", lambda: OutageReserveConfig(recovery_gap_pct=2))
+    rechaza("histéresis de Recovery > 5", lambda: OutageReserveConfig(recovery_gap_pct=6))
+    on = "\noutage_reserve:\n  enabled: true\n"
+    check("activado con la regla del día nublado se acepta",
+          load_config(escribe_yaml(tmp, YAML_BASE + on, "or_ok.yaml")).outage_reserve.enabled)
+    y = YAML_BASE.replace("charging:\n", "charging:\n  cloudy_clarity_threshold: 0\n", 1) + on
+    rechaza("activado sin regla del día nublado (umbral 0)",
+            lambda: load_config(escribe_yaml(tmp, y, "or_sin_regla.yaml")))
+    y = YAML_BASE + on + "  cloudy_min_soc_pct: 95\n  recovery_gap_pct: 5\n"
+    rechaza("cloudy + histéresis >= max_soc_pct",
+            lambda: load_config(escribe_yaml(tmp, y, "or_tope.yaml")))
+
+
 def test_defaults_calibracion():
     print("\n=== Defaults de calibración dinámica ===")
     c = ChargingConfig()
@@ -441,6 +461,7 @@ def main():
             test_env_overrides(tmp)
             test_claves_obsoletas(tmp)
             test_balance_cruzado(tmp)
+            test_reserva_cortes(tmp)
             test_recarga_en_caliente(tmp)
         test_validadores()
         test_defaults_calibracion()

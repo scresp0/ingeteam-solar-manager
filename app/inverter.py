@@ -325,6 +325,29 @@ def decode_schedule(regs: dict[int, int]) -> ScheduleState:
 
 
 @_serialize_modbus
+def read_soc_min_levels(cfg: InverterConfig) -> tuple[int, int] | None:
+    """(SOC Min, SOC Recovery) de 6.3 Parámetros Autoconsumo: holding 40126 y
+    40131, en una sola lectura (40126–40131). None si falla.
+
+    SOC Min para la descarga en autoconsumo; SOC Recovery (> SOC Min) la reanuda.
+    En un corte la batería sigue hasta SOC Descx (40127, 6.1), no hasta SOC Min:
+    la banda SOC Min → SOC Descx es la reserva para cortes (v2.08)."""
+    client = ModbusTcpClient(host=cfg.get_modbus_host(), port=cfg.modbus_port,
+                             timeout=cfg.browser_timeout_seconds)
+    try:
+        if not client.connect():
+            raise InverterError(f"No se pudo conectar al inversor en {cfg.get_modbus_host()}:502")
+        result = client.read_holding_registers(address=125, count=6, slave=cfg.modbus_slave)
+        if result.isError():
+            raise InverterError(f"Error MODBUS al leer 40126–40131: {result}")
+        return int(result.registers[0]), int(result.registers[5])
+    except Exception as e:
+        logger.warning(f"No se pudo leer SOC Min / SOC Recovery por MODBUS: {e}")
+        return None
+    finally:
+        client.close()
+
+
 def read_schedule_state(cfg: InverterConfig) -> ScheduleState | None:
     """Lee 6.3.1 y 6.3.2 por MODBUS. None si falla (el caller fuerza la reescritura).
 

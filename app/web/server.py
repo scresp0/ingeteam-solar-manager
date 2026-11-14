@@ -126,6 +126,13 @@ _EDITABLE_FIELDS: dict[str, dict[str, tuple[str, str | None]]] = {
         "retention":                ("int",  None),
         "timeout_seconds":          ("int",  None),
     },
+    # v2.08 — SOC mínimo dinámico (reserva para cortes).
+    "outage_reserve": {
+        "enabled":            ("bool", None),
+        "base_min_soc_pct":   ("int",  None),
+        "cloudy_min_soc_pct": ("int",  None),
+        "recovery_gap_pct":   ("int",  None),
+    },
     "system": {
         "log_level":   ("str_required", "LOG_LEVEL"),
         "log_file":    ("str_required", None),
@@ -273,6 +280,7 @@ _SECTION_MODELS: dict[str, str] = {
     "charging":       "ChargingConfig",
     "charge_current": "ChargeCurrentConfig",
     "backup":         "BackupConfig",
+    "outage_reserve": "OutageReserveConfig",
     "system":         "SystemConfig",
     "email":          "EmailConfig",
     "influxdb":       "InfluxDBConfig",

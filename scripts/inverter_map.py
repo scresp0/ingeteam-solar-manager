@@ -56,6 +56,7 @@ MODBUS_REGISTERS = {
     "L-709": ("online", 78, "30079 Cargas totales"),
     "L-242": ("holding", 86, "40087 Corriente máxima de carga", "1.2- BMS Battery Settings"),
     "L-462": ("holding", 125, "40126 SOC mínimo", "6.3- Self Consumption Settings"),
+    "L-461": ("holding", 130, "40131 SOC Recovery", "6.3- Self Consumption Settings"),
     "L-642": ("holding", 131, "40132 Capacidad nominal", "1.2- BMS Battery Settings"),
 }
 # Atributos de un registro cuyo cambio altera el valor leído.
