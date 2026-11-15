@@ -329,6 +329,69 @@ def _current_solar_bias(cfg: AppConfig) -> float:
         bias = None
     return bias if bias is not None else cfg.charging.solar_bias_factor
 
+
+def _algorithm_solar(cfg: AppConfig, target: date, hours: list, p10_kw: list,
+                     p50_kw: list, p90_total: float) -> dict:
+    """Solar efectiva por hora tal como la usa decision.decide para `target`:
+    (p10·rf + p50·(1−rf))·bias, con rf del día k contado desde el día del tramo
+    (pesimismo creciente) y p10 puro si el día es nublado (v2.07).
+
+    k = días desde operating_day, con suelo 0: hoy, tras las 08:00 de un
+    laborable, el tramo ya es el de mañana, pero la barra de hoy es la que
+    usó el ciclo de anoche (k = 0)."""
+    from datetime import timedelta
+    from zoneinfo import ZoneInfo
+    from app.decision import day_rf, effective_kwh, operating_day
+    from app.storage import get_clear_sky_reference, get_dynamic_risk_factor
+
+    ch = cfg.charging
+    now = datetime.now(ZoneInfo(cfg.system.timezone)).replace(tzinfo=None)
+    day0 = operating_day(now, cfg.tariff.weekend_days, cfg.tariff.holidays)
+    k = max(0, (target - day0).days)
+
+    try:
+        rf_base = get_dynamic_risk_factor(cfg.influxdb, window_days=ch.risk_factor_window_days,
+                                          min_days=ch.risk_factor_min_days_in_window)
+    except Exception:
+        rf_base = None
+    if rf_base is None:
+        rf_base = ch.risk_factor
+    bias = _current_solar_bias(cfg)
+
+    # Referencia de cielo despejado como en main._collect_decision_inputs:
+    # máximo entre el p90 guardado y el p90 del horizonte (aquí, del día mostrado
+    # y de los del horizonte que haya en la caché de Solcast).
+    clarity = None
+    p50_total = sum(v or 0.0 for v in p50_kw)
+    if ch.cloudy_clarity_threshold > 0:
+        try:
+            stored = get_clear_sky_reference(cfg.influxdb, window_days=ch.clear_sky_window_days)
+        except Exception:
+            stored = None
+        horizon_p90 = p90_total
+        try:
+            from app.solcast import get_solar_days
+            days = get_solar_days(cfg.solcast, day0, ch.horizon_days, cfg.system.timezone)
+            horizon_p90 = max([horizon_p90] + [d.totals().p90 for d in days])
+        except Exception:
+            pass
+        clear_sky = max(stored or 0.0, horizon_p90)
+        if clear_sky > 0:
+            clarity = p50_total / clear_sky
+
+    rf = day_rf(rf_base, ch.risk_factor_step_per_day, k, clarity, ch.cloudy_clarity_threshold)
+    alg = [round(effective_kwh(p10 or 0.0, p50 or 0.0, rf, bias), 3)
+           for p10, p50 in zip(p10_kw, p50_kw)]
+    return {
+        "alg_kw": alg,
+        "total_alg_kwh": round(sum(alg), 2),   # kW medios por hora × 1 h
+        "alg_rf": round(rf, 3),
+        "alg_k": k,
+        "alg_cloudy": clarity is not None and clarity < ch.cloudy_clarity_threshold,
+        "alg_clarity": round(clarity, 2) if clarity is not None else None,
+    }
+
+
 app = FastAPI(title="solar-manager", docs_url=None, redoc_url=None)
 
 # Buffer de jobs en ejecución: job_id → deque de líneas de log
@@ -535,6 +598,7 @@ def create_app(cfg: AppConfig) -> FastAPI:
                 "solar_bias_factor": round(bias, 4),
                 "cached_at": cached_at,
                 "intervals": used_intervals,
+                **_algorithm_solar(cfg, tomorrow, hours_out, p10_out, p50_out, total_p90),
             }
 
         except Exception as e:
@@ -927,6 +991,17 @@ def create_app(cfg: AppConfig) -> FastAPI:
         raw_total = result.get("total_p50_kwh") or 0
         result["total_p50_calibrated_kwh"] = round(raw_total * bias, 2)
         result["solar_bias_factor"] = round(bias, 4)
+
+        # Hoy: barras con la solar efectiva del algoritmo (días pasados y
+        # semana/mes siguen con el p50 crudo: no se guardó el rf de entonces).
+        if view == "day" and date == datetime.now().date().isoformat() and result.get("hours"):
+            try:
+                result.update(await asyncio.to_thread(
+                    _algorithm_solar, cfg, datetime.now().date(), result["hours"],
+                    result.get("p10_kw") or [], result.get("p50_kw") or [],
+                    sum(v or 0.0 for v in result.get("p90_kw") or [])))
+            except Exception as e:
+                logger.warning(f"No se pudo calcular la solar del algoritmo para hoy: {e}")
         return result
 
     @app.get("/api/config")
