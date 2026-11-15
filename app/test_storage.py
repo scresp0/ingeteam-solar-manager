@@ -131,6 +131,22 @@ def test_avg_field():
         check("consulta fallida → None (no rompe el ciclo)",
               storage.get_avg_night_consumption(CFG, 30, 1), None)
 
+    # Consumo 08–24 h: media de (diario − nocturno) DÍA A DÍA (v2.11, lo usa la
+    # decisión). Un día sin uno de los dos campos no cuenta.
+    def q_post(cfg, flux):
+        assert "consumption_kwh" in flux and "night_consumption_kwh" in flux, flux
+        return tabla([
+            _Rec(values={"consumption_kwh": 10.0, "night_consumption_kwh": 3.0}),
+            _Rec(values={"consumption_kwh": 14.0, "night_consumption_kwh": 5.0}),
+            _Rec(values={"consumption_kwh": 12.0}),
+        ])
+
+    with con_query(q_post):
+        check("08–24 h = media de (diario − nocturno) por día",
+              storage.get_avg_post_valley_consumption(CFG, 7, 2), 8.0)
+        check("día sin nocturno no cuenta → bajo el mínimo → None",
+              storage.get_avg_post_valley_consumption(CFG, 7, 3), None)
+
 
 # ── El JOIN ciclo_carga ↔ stats_diarias ────────────────────────────────────
 def _pairs_query(ciclo, stats):
