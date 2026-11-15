@@ -224,6 +224,7 @@ Tres parámetros se calculan automáticamente a partir del histórico almacenado
   | 28 kWh | no cargar | no cargar | 0.0 kWh | 0.0 kWh |
 
 - ⚠️ **`to_charge_kwh` engaña cuando `target_soc < SOC actual`**: se calcula como `target_kwh − energy_stored` y no descuenta el consumo nocturno, así que marca 0 aunque sí entre energía de red. La decisión es correcta — el inversor mantiene el SOC en el objetivo durante el valle en vez de dejarlo caer — pero para medir el impacto real hay que mirar `target_soc_pct`, no `to_charge_kwh`.
+- **Desde v2.11 la decisión no usa `diario − nocturno` de dos ventanas distintas**: el consumo 08–24 h es la media directa por día (`get_avg_post_valley_consumption`, ventana del nocturno, 7 d) y `daily_consumption_kwh` = nocturno + esa media. El diario queda de fallback. Motivo y backtest en ARCHITECTURE §4.
 - Guardia de coherencia en `_collect_decision_inputs`: si el nocturno dinámico supera al diario (ventanas distintas, o un diario caído al fallback), `daytime` se iría a 0 y el déficit colapsaría en silencio → se emite WARNING y se recorta el nocturno al diario.
 
 ### Consumo nocturno dinámico (`storage.get_avg_night_consumption`)

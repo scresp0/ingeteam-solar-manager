@@ -543,7 +543,8 @@ UTC quedaría emparejado con el día equivocado — de ahí que `run_recheck` no
 
 **Dónde se aplica cada uno:**
 
-- Consumo nocturno y diario → `DecisionInput` (`decide`).
+- Consumo nocturno y 08–24 h → `DecisionInput` (`decide`). El diario solo entra
+  como fallback del de 08–24 h (ver abajo).
 - Risk factor → ponderación p10/p50 en `_solar_effective`.
 - Bias solar → multiplicador dentro de `_solar_effective`, **y también** en el
   controlador de corriente (`_solar_surplus_window`) y en los totales que muestra la
@@ -553,10 +554,20 @@ UTC quedaría emparejado con el día equivocado — de ahí que `run_recheck` no
 guardan el forecast **crudo** de Solcast. Si se guardara ya calibrado, el cálculo del
 bias sobre ese dato se realimentaría.
 
-**Un quinto valor derivado**, `get_avg_post_valley_consumption`
-(= `consumption_kwh − night_consumption_kwh` por día, filtro `> 0.5`), no calibra
-ninguna decisión: solo es el fallback del consumo de la vivienda en el controlador de
-corriente. Usa los parámetros de ventana del **consumo nocturno**.
+**Consumo 08–24 h (v2.11)**, `get_avg_post_valley_consumption`
+(= `consumption_kwh − night_consumption_kwh` **por día**, filtro `> 0.5`), con los
+parámetros de ventana del **consumo nocturno**. `_collect_decision_inputs` fija
+`daily_consumption_kwh = nocturno + 08–24 h`, de modo que el `daily − night` que usa
+`decide` es esa media directa. Si no hay días suficientes, cae a la media diaria
+(`get_avg_daily_consumption`) y, si tampoco, a config. Hasta v2.10 la decisión restaba
+dos medias de ventanas distintas (diario 14 d − nocturno 7 d): cuando el consumo
+cambiaba de nivel, descontaba una noche reciente a un día de hace dos semanas (el
+2026-11-15: 6,45 kWh frente a 8,02 kWh de la última semana). Backtest sobre los
+laborables del 2026-06-20 al 2026-11-14 (96 días): error medio 1,98 → 1,75 kWh,
+sesgo +0,29 → −0,02. El error dominante sigue siendo la variación de un día a otro (≈30 %
+de los laborables consumen > 1 kWh más de lo previsto, ~2,5 kWh de media): lo cubre
+`safety_margin_kwh`, no la media. También es el fallback del consumo de la vivienda en
+el controlador de corriente.
 
 ---
 

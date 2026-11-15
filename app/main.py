@@ -208,6 +208,25 @@ def _collect_decision_inputs(
             f"(config — menos de {cfg.charging.daily_consumption_min_days_in_window} días en InfluxDB)"
         )
 
+    # 3c. Consumo 08–24 h (v2.11): la decisión solo usa `daily − night`. Restar
+    # dos medias de ventanas distintas (diario 14 d, nocturno 7 d) descontaba
+    # una noche reciente a un día de hace dos semanas: con el consumo subiendo
+    # (12-nov), el diurno salió 6,45 kWh frente a 8,02 de la última semana.
+    # Media directa de (diario − nocturno) por día, con la ventana del nocturno:
+    # en el histórico (jun–nov, laborables) error medio 1,75 kWh frente a 1,98.
+    # El diario queda solo como fallback si no hay días suficientes.
+    avg_post = get_avg_post_valley_consumption(
+        cfg.influxdb,
+        window_days=cfg.charging.night_consumption_window_days,
+        min_days=cfg.charging.night_consumption_min_days_in_window,
+    )
+    if avg_post is not None:
+        logger.info(
+            f"Consumo 08–24 h dinámico: {avg_post} kWh "
+            f"(media {cfg.charging.night_consumption_window_days}d)"
+        )
+        daily_consumption_kwh = round(night_consumption_kwh + avg_post, 3)
+
     # Coherencia: el nocturno es un subconjunto del diario. Si la media dinámica
     # del nocturno supera al diario (ventanas distintas, o un diario que cayó al
     # fallback de config), `daytime = daily − night` se iría a 0 y el déficit
