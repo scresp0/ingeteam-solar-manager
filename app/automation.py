@@ -99,11 +99,17 @@ class ScheduleState:
     # en vez de 07:59. Solo lo decodifica la lectura MODBUS; fuera de la comparación
     # para que diag_automation (web vs MODBUS) no lo marque como discrepancia.
     charge_all_day: bool = field(default=False, compare=False)
+    # SOC Grid 2 (Prog 2, S-D) de 6.3.1. Solo lo lee MODBUS (None por web). Hasta
+    # v2.11 no se leía: si se quedaba distinto de SOC Grid 1 no se detectaba.
+    charge_soc_2_pct: Optional[int] = field(default=None, compare=False)
 
     def charge_str(self) -> str:
         if not self.charge_active:
             return "DESACTIVADA"
-        return f"ACTIVA (SOC {self.charge_soc_pct}%" + (", hasta 23:59)" if self.charge_all_day else ")")
+        soc = f"SOC {self.charge_soc_pct}%"
+        if self.charge_soc_2_pct is not None and self.charge_soc_2_pct != self.charge_soc_pct:
+            soc += f" · S-D {self.charge_soc_2_pct}%"
+        return f"ACTIVA ({soc}" + (", hasta 23:59)" if self.charge_all_day else ")")
 
     def discharge_str(self) -> str:
         return "BLOQUEADA" if self.discharge_blocked else "LIBRE"
@@ -283,7 +289,246 @@ def _browser_page(cfg: InverterConfig):
             browser.close()
 
 
+# ---------------------------------------------------------------------------
+# Escritura verificada (v2.12): UNA función para todas las secciones
+# ---------------------------------------------------------------------------
+# Cada escritura se describe como datos (`SectionWrite`): la sección de la web, los
+# campos a rellenar y, en CADA campo, el holding register (y los bits) donde el
+# inversor lo guarda. `write_verified` rellena la web, pulsa Escribir y comprueba
+# por MODBUS que todos los campos quedaron con su valor; si no, reintenta una vez
+# y, si sigue sin cuadrar, lanza AutomationError. Como el registro va en el propio
+# campo, una escritura nueva no puede quedarse sin verificar.
+#
+# Por qué por MODBUS y no fiándose de la respuesta de la web: el 2026-11-16 la web
+# contestó «success» a una escritura de 6.3.1 que dejó SOC Grid 1 en 71 y solo
+# cambió SOC Grid 2. La web solo envía los campos que cree cambiados, y la
+# respuesta confirma lo enviado, no lo que se pretendía. Hasta v2.11 cada sección
+# verificaba a su manera (6.3.2 releyendo la web, 1.2 y 6.3 por MODBUS desde
+# main.py) y 6.3.1 no verificaba nada.
+#
+# Mapa de registros: `GET /inverter/map/1` (firmware ABH1007AG), comprobado en vivo
+# el 2026-11-16. Las horas van empaquetadas como hora·256 + minuto.
+
+@dataclass(frozen=True)
+class Reg:
+    """Holding register 4xxxx. `start`/`length` acotan los bits cuando el registro
+    está empaquetado (modos de 6.3.1/6.3.2, que comparten 40101 con otros campos;
+    horas = hora·256 + minuto)."""
+    addr: int
+    start: int = 0
+    length: int = 16
+
+    def get(self, raw: int) -> int:
+        return (raw >> self.start) & ((1 << self.length) - 1)
+
+
+def _hour(addr: int) -> Reg:
+    return Reg(addr, 8, 8)
+
+
+def _minute(addr: int) -> Reg:
+    return Reg(addr, 0, 8)
+
+
+@dataclass(frozen=True)
+class WebField:
+    label: str            # texto de la fila en la tabla de la web
+    value: int
+    reg: Reg              # dónde lo guarda el inversor (verificación por MODBUS)
+    index: int = 0        # n-ésima fila con esa etiqueta ("Hora On" sale dos veces)
+    select: bool = False  # desplegable (modo) en vez de casilla
+
+
+@dataclass(frozen=True)
+class SectionWrite:
+    what: str                     # nombre para el log ("6.3.1", "SOC Min"…)
+    section: str                  # texto del enlace de la sección en Ajustes avanzados
+    fields: tuple[WebField, ...]
+
+
+def _schedule_fields(mode_label: str, mode: str, mode_reg: Reg, index: int,
+                     on: tuple[int, int, int], off: tuple[int, int, int]) -> list[WebField]:
+    """Modo + Hora/Minuto On/Off de una programación horaria. `on`/`off` =
+    (hora, minuto, registro)."""
+    (h_on, m_on, r_on), (h_off, m_off, r_off) = on, off
+    return [
+        WebField(mode_label, int(mode), mode_reg, select=True),
+        WebField("Hora On",    h_on,  _hour(r_on),    index),
+        WebField("Minuto On",  m_on,  _minute(r_on),  index),
+        WebField("Hora Off",   h_off, _hour(r_off),   index),
+        WebField("Minuto Off", m_off, _minute(r_off), index),
+    ]
+
+
+def charge_schedule_write(charge_needed: bool, soc: int, profile: LabelProfile,
+                          weekend_all_day: bool = False) -> SectionWrite:
+    """6.3.1. Prog 1 L-V y Prog 2 S-D, 00:01–07:59 (Prog 2 hasta 23:59 con
+    weekend_all_day: carga de reserva de día valle, v2.09). Desactivar = solo los
+    modos."""
+    mode_1, mode_2 = Reg(40101, 5, 2), Reg(40134, 1, 2)
+    if not charge_needed:
+        return SectionWrite("6.3.1", "6.3.1", (
+            WebField(profile.charge_prog_1, int(SCHEDULE_DISABLED), mode_1, select=True),
+            WebField(profile.charge_prog_2, int(SCHEDULE_DISABLED), mode_2, select=True),
+        ))
+    off_2 = (ALL_DAY_HOUR_OFF, ALL_DAY_MIN_OFF) if weekend_all_day else (VALLEY_HOUR_OFF, VALLEY_MIN_OFF)
+    return SectionWrite("6.3.1", "6.3.1", tuple(
+        _schedule_fields(profile.charge_prog_1, SCHEDULE_WEEKDAY, mode_1, 0,
+                         (VALLEY_HOUR_ON, VALLEY_MIN_ON, 40118),
+                         (VALLEY_HOUR_OFF, VALLEY_MIN_OFF, 40119))
+        + [WebField(LABEL_SOC_1, soc, Reg(40120))]
+        + _schedule_fields(profile.charge_prog_2, SCHEDULE_WEEKEND, mode_2, 1,
+                           (VALLEY_HOUR_ON, VALLEY_MIN_ON, 40062), (*off_2, 40063))
+        + [WebField(LABEL_SOC_2, soc, Reg(40064))]
+    ))
+
+
+def discharge_schedule_write(discharge_blocked: bool, profile: LabelProfile) -> SectionWrite:
+    """6.3.2. Libre = ambos modos Desactivado. Bloqueo = franjas en que SÍ se permite
+    descargar (ver DISC_*): L-V 08:00–23:59, S-D 00:00–00:01."""
+    mode_1, mode_2 = Reg(40101, 10, 2), Reg(40101, 12, 2)
+    if not discharge_blocked:
+        return SectionWrite("6.3.2", "6.3.2", (
+            WebField(profile.disc_prog_1, int(SCHEDULE_DISABLED), mode_1, select=True),
+            WebField(profile.disc_prog_2, int(SCHEDULE_DISABLED), mode_2, select=True),
+        ))
+    return SectionWrite("6.3.2", "6.3.2", tuple(
+        _schedule_fields(profile.disc_prog_1, SCHEDULE_WEEKDAY, mode_1, 0,
+                         (DISC_WEEKDAY_ON_H, DISC_WEEKDAY_ON_M, 40121),
+                         (DISC_WEEKDAY_OFF_H, DISC_WEEKDAY_OFF_M, 40122))
+        + _schedule_fields(profile.disc_prog_2, SCHEDULE_WEEKEND, mode_2, 1,
+                           (DISC_WEEKEND_ON_H, DISC_WEEKEND_ON_M, 40065),
+                           (DISC_WEEKEND_OFF_H, DISC_WEEKEND_OFF_M, 40066))
+    ))
+
+
+def charge_current_write(amps: int) -> SectionWrite:
+    """1.2 Parámetros Batería con BMS: corriente máxima de carga (A)."""
+    return SectionWrite("corriente de carga", LABEL_SECTION_BATTERY_PARAMS, (
+        WebField(LABEL_CHARGE_CURRENT_MAX, amps, Reg(40087)),
+    ))
+
+
+def min_soc_write(min_pct: int, recovery_pct: int) -> SectionWrite:
+    """6.3 Parámetros Autoconsumo: SOC Min y SOC Recovery, en una sola escritura."""
+    return SectionWrite("SOC Min", LABEL_SECTION_SELF_CONSUMPTION, (
+        WebField(LABEL_SOC_MIN, min_pct, Reg(40126)),
+        WebField(LABEL_SOC_RECOVERY, recovery_pct, Reg(40131)),
+    ))
+
+
+def _navigate_to_section(page: Page, section: str) -> None:
+    """Configuración → Ajustes avanzados → `section`, y pulsa Leer (carga los valores
+    del inversor y habilita Escribir). Leer = btn-success, por clase: independiente
+    del idioma."""
+    _open_ajustes_avanzados(page)
+    page.locator(f"text={section}").first.click()
+    page.wait_for_load_state("networkidle")
+    page.wait_for_timeout(1000)
+    page.locator("button.btn-success").click()
+    page.wait_for_load_state("networkidle")
+    page.wait_for_timeout(2000)
+    logger.debug(f"En la sección {section}")
+
+
+def _field_element(page: Page, f: WebField):
+    rows = page.locator("table tr").filter(has_text=f.label).all()
+    if len(rows) <= f.index:
+        raise AutomationError(
+            f"No se encuentra la fila '{f.label}' [{f.index}] ({len(rows)} con esa etiqueta)")
+    return rows[f.index].locator("select" if f.select else "input").first
+
+
+def _same_value(current: str, value: int) -> bool:
+    try:
+        return int(float(current)) == value
+    except (TypeError, ValueError):
+        return False
+
+
+def _fill_field(page: Page, f: WebField) -> bool:
+    """Pone el valor en la web (Vue: type + eventos input/change). Devuelve False si
+    ya lo tenía."""
+    el = _field_element(page, f)
+    if _same_value(el.input_value(), f.value):
+        return False
+    if f.select:
+        el.select_option(value=str(f.value))
+        el.dispatch_event("change")
+    else:
+        el.click(click_count=3)
+        el.press("Control+a")
+        el.press("Backspace")
+        el.type(str(f.value))
+        el.dispatch_event("input")
+        el.dispatch_event("change")
+    logger.debug(f"  '{f.label[:40]}' [{f.index}] → {f.value}")
+    return True
+
+
 @_serialize_web
+def _web_write(cfg: InverterConfig, w: SectionWrite, dry_run: bool) -> list[str]:
+    """Una sesión web: rellena la sección y pulsa Escribir. Devuelve lo que se envió
+    al inversor (para el log si la verificación falla). No escribe si la web ya tenía
+    todos los valores."""
+    with _browser_page(cfg) as page:
+        try:
+            writes = _capture_holding_writes(page)
+            _login(page, cfg)
+            _navigate_to_section(page, w.section)
+            _read_current_values(page)
+            changed = [f for f in w.fields if _fill_field(page, f)]
+            if dry_run:
+                logger.info(f"[DRY RUN] {w.what}: valores rellenados — NO se pulsa Escribir")
+            elif not changed:
+                logger.info(f"{w.what}: la web ya tiene esos valores — no se pulsa Escribir")
+            else:
+                _click_write_confirmed(page, w.what)
+            return writes
+        except PlaywrightTimeout as e:
+            raise AutomationError(f"Timeout en la interfaz web ({w.what}): {e}") from e
+        except AutomationError:
+            raise
+        except Exception as e:
+            raise AutomationError(f"Error inesperado escribiendo {w.what}: {e}") from e
+
+
+def _mismatches(w: SectionWrite, raw: dict[int, int]) -> list[str]:
+    return [f"{f.label[:30]}[{f.index}] {f.value}≠{f.reg.get(raw[f.reg.addr])} ({f.reg.addr})"
+            for f in w.fields if f.reg.get(raw[f.reg.addr]) != f.value]
+
+
+def write_verified(cfg: InverterConfig, w: SectionWrite, dry_run: bool = False,
+                   *, web_write=None, read_regs=None) -> None:
+    """Escribe `w` por la web y verifica cada campo por MODBUS. Si algún campo no
+    quedó como se pretendía, reintenta una vez (sesión nueva) y, si sigue igual,
+    lanza AutomationError con lo que se envió al inversor. Con dry_run solo rellena.
+
+    `web_write`/`read_regs` se inyectan en los tests; por defecto, Playwright y
+    `inverter.read_holding`."""
+    web_write = web_write or _web_write
+    if read_regs is None:
+        from app.inverter import read_holding as read_regs   # diferido: inverter importa de aquí
+    msg = ""
+    for attempt in (1, 2):
+        sent = web_write(cfg, w, dry_run)
+        if dry_run:
+            return
+        try:
+            raw = read_regs(cfg, sorted({f.reg.addr for f in w.fields}))
+        except Exception as e:
+            raise AutomationError(f"{w.what}: no se pudo verificar por MODBUS: {e}") from e
+        bad = _mismatches(w, raw)
+        if not bad:
+            logger.info(f"{w.what} verificada por MODBUS ({len(w.fields)} campos)")
+            return
+        msg = (f"{w.what}: el inversor no quedó como se pretendía: {', '.join(bad)} — "
+               f"enviado: {_describe_writes(sent)}")
+        if attempt == 1:
+            logger.warning(msg + " — reintentando")
+    raise AutomationError(msg + " (también tras reintentar)")
+
+
 def set_charge_schedule(
     cfg: InverterConfig,
     charge_needed: bool,
@@ -292,76 +537,19 @@ def set_charge_schedule(
     profile: Optional[LabelProfile] = None,
     weekend_all_day: bool = False,
 ) -> None:
-    """
-    Configura la programación horaria de carga en la web del inversor.
-
-    Si charge_needed=False: desactiva ambas programaciones (Desactivado)
-    Si charge_needed=True:
-        Programación 1: Entre semana (L-V), SOC objetivo, 00:01 - 07:59
-        Programación 2: Fin de semana (S-D), SOC objetivo, 00:01 - 07:59
-                        (00:01 - 23:59 con weekend_all_day: carga de reserva de
-                        un día valle hasta SOC Min, v2.09)
-
-    Args:
-        cfg:            configuración del inversor
-        charge_needed:  si False, desactiva la carga de red
-        target_soc_pct: SOC objetivo (solo relevante si charge_needed=True)
-        dry_run:        si True, navega y rellena pero NO pulsa Escribir
-        profile:        perfil de etiquetas; None → perfil activo del proceso
-
-    Raises:
-        AutomationError: si no se puede completar la operación
-    """
-    prof = _profile(profile)
+    """Configura 6.3.1 (ver `charge_schedule_write`) y la verifica por MODBUS.
+    Lanza AutomationError si no se puede o no queda como se pretendía."""
     soc = int(round(target_soc_pct)) if charge_needed else 0
     action = f"SOC objetivo = {soc}%" if charge_needed else "DESACTIVAR carga de red"
     logger.info(f"{'[DRY RUN] ' if dry_run else ''}Configurando carga horaria: {action}")
-
-    with _browser_page(cfg) as page:
-        try:
-            _login(page, cfg)
-            _navigate_to_charge_schedule(page)
-            _read_current_values(page)
-
-            if not charge_needed:
-                # Desactivar ambas programaciones — no cargar de red
-                _set_select_by_exact_label(page, prof.charge_prog_1, SCHEDULE_DISABLED)
-                _set_select_by_exact_label(page, prof.charge_prog_2, SCHEDULE_DISABLED)
-            else:
-                # Programación 1 — entre semana
-                _set_select_by_exact_label(page, prof.charge_prog_1, SCHEDULE_WEEKDAY)
-                _set_input_by_exact_label(page, LABEL_SOC_1, str(soc))
-                _set_input_by_index(page, "Hora On",    0, str(VALLEY_HOUR_ON))
-                _set_input_by_index(page, "Minuto On",  0, str(VALLEY_MIN_ON))
-                _set_input_by_index(page, "Hora Off",   0, str(VALLEY_HOUR_OFF))
-                _set_input_by_index(page, "Minuto Off", 0, str(VALLEY_MIN_OFF))
-
-                # Programación 2 — fin de semana
-                _set_select_by_exact_label(page, prof.charge_prog_2, SCHEDULE_WEEKEND)
-                _set_input_by_exact_label(page, LABEL_SOC_2, str(soc))
-                _set_input_by_index(page, "Hora On",    1, str(VALLEY_HOUR_ON))
-                _set_input_by_index(page, "Minuto On",  1, str(VALLEY_MIN_ON))
-                _set_input_by_index(page, "Hora Off",   1,
-                                    str(ALL_DAY_HOUR_OFF if weekend_all_day else VALLEY_HOUR_OFF))
-                _set_input_by_index(page, "Minuto Off", 1,
-                                    str(ALL_DAY_MIN_OFF if weekend_all_day else VALLEY_MIN_OFF))
-
-            if dry_run:
-                logger.info("[DRY RUN] Valores rellenados correctamente — NO se pulsa Escribir")
-            else:
-                _click_write_confirmed(page, "6.3.1")
-                state = _load_schedule_state() or _ScheduleState()
-                state.charge_needed = charge_needed
-                state.target_soc_pct = soc
-                _save_schedule_state(state)
-                logger.info(f"Programación horaria guardada (SOC={soc}%)")
-
-        except PlaywrightTimeout as e:
-            raise AutomationError(f"Timeout en la interfaz web: {e}") from e
-        except AutomationError:
-            raise
-        except Exception as e:
-            raise AutomationError(f"Error inesperado en la automatización: {e}") from e
+    write_verified(cfg, charge_schedule_write(charge_needed, soc, _profile(profile),
+                                              weekend_all_day), dry_run)
+    if not dry_run:
+        state = _load_schedule_state() or _ScheduleState()
+        state.charge_needed = charge_needed
+        state.target_soc_pct = soc
+        _save_schedule_state(state)
+        logger.info(f"Programación horaria guardada (SOC={soc}%)")
 
 
 # ---------------------------------------------------------------------------
@@ -420,31 +608,6 @@ def _open_ajustes_avanzados(page: Page) -> None:
     page.wait_for_timeout(3000)
 
 
-def _navigate_to_charge_schedule(page: Page) -> None:
-    """Navega a Configuración → Ajustes avanzados → 6.3.1."""
-    logger.debug("Navegando a Configuración")
-
-    # Captura para diagnóstico del idioma/estado de la página
-    page.screenshot(path="/app/logs/screenshot_after_login.png")
-    logger.debug("Captura guardada en /app/logs/screenshot_after_login.png")
-
-    _open_ajustes_avanzados(page)
-
-    # Clic en 6.3.1
-    page.locator("text=6.3.1").first.click()
-    page.wait_for_load_state("networkidle")
-    page.wait_for_timeout(1000)
-
-    # Pulsar "Leer" para cargar los valores actuales y habilitar "Escribir"
-    # El botón Leer puede estar en español o inglés según el idioma del navegador
-    logger.debug("Pulsando Leer para cargar valores y habilitar Escribir")
-    # Leer = btn-success, Escribir = btn-warning — identificamos por clase, independiente del idioma
-    page.locator("button.btn-success").click()
-    page.wait_for_load_state("networkidle")
-    page.wait_for_timeout(2000)
-    logger.debug("En pantalla 6.3.1 Programación Horaria: Carga de Batería desde Red")
-
-
 def _read_current_values(page: Page) -> None:
     """Lee y registra en el log los valores actuales antes de modificar."""
     rows = page.locator("table tr").all()
@@ -459,50 +622,6 @@ def _read_current_values(page: Page) -> None:
                 value = "?"
             current.append(f"{label}={value}")
     logger.info("Valores actuales antes de modificar: " + " | ".join(current))
-
-
-def _set_input_by_exact_label(page: Page, label: str, value: str) -> None:
-    """Localiza un input por el texto exacto de su etiqueta y establece el valor."""
-    row = page.locator(f"table tr").filter(has_text=label).first
-    inp = row.locator("input").first
-    inp.click(click_count=3)
-    inp.press("Control+a")
-    inp.press("Backspace")
-    inp.type(value)
-    inp.dispatch_event("input")
-    inp.dispatch_event("change")
-    logger.debug(f"  '{label[:40]}' → {value}")
-
-
-def _set_input_by_index(page: Page, label: str, index: int, value: str) -> None:
-    """
-    Localiza un input por etiqueta cuando aparece varias veces en la tabla.
-    index=0 → primera ocurrencia (Programación 1)
-    index=1 → segunda ocurrencia (Programación 2)
-    """
-    rows = page.locator(f"table tr").filter(has_text=label).all()
-    if len(rows) <= index:
-        raise AutomationError(
-            f"Se esperaba al menos {index+1} filas con etiqueta '{label}', "
-            f"solo se encontraron {len(rows)}"
-        )
-    inp = rows[index].locator("input").first
-    inp.click(click_count=3)
-    inp.press("Control+a")
-    inp.press("Backspace")
-    inp.type(value)
-    inp.dispatch_event("input")
-    inp.dispatch_event("change")
-    logger.debug(f"  '{label}' [{index}] → {value}")
-
-
-def _set_select_by_exact_label(page: Page, label: str, value: str) -> None:
-    """Localiza un select por el texto exacto de su etiqueta y selecciona la opción."""
-    row = page.locator("table tr").filter(has_text=label).first
-    sel = row.locator("select")
-    sel.select_option(value=value)
-    sel.dispatch_event("change")
-    logger.debug(f"  '{label[:40]}' → {value}")
 
 
 def _click_write(page: Page) -> None:
@@ -568,95 +687,22 @@ DISC_WEEKEND_ON_H,  DISC_WEEKEND_ON_M  = 0, 0
 DISC_WEEKEND_OFF_H, DISC_WEEKEND_OFF_M = 0, 1
 
 
-@_serialize_web
 def set_discharge_schedule(
     cfg: InverterConfig,
     discharge_blocked: bool,
     dry_run: bool = False,
     profile: Optional[LabelProfile] = None,
 ) -> None:
-    """
-    Configura la programación horaria de descarga en la web del inversor (6.3.2).
-
-    Si discharge_blocked=False: desactiva ambas programaciones (descarga libre siempre)
-    Si discharge_blocked=True:
-        Prog 1 Entre semana (L-V): 00:01–07:59  → solo bloquea el valle; a las 08:00 permite descargar
-        Prog 2 Fin de semana (S-D): 00:01–23:59 → bloquea todo el día (fin de semana es valle 24h)
-
-    Args:
-        cfg:               configuración del inversor
-        discharge_blocked: si True, bloquea descarga durante el horario valle
-        dry_run:           si True, navega y rellena pero NO pulsa Escribir
-        profile:           perfil de etiquetas; None → perfil activo del proceso
-    """
-    prof = _profile(profile)
-    action = "BLOQUEAR descarga valle (L-V 00:01–07:59 · S-D 00:01–23:59)" if discharge_blocked else "Descarga libre"
+    """Configura 6.3.2 (ver `discharge_schedule_write`) y la verifica por MODBUS.
+    Lanza AutomationError si no se puede o no queda como se pretendía."""
+    action = "BLOQUEAR descarga en el valle" if discharge_blocked else "Descarga libre"
     logger.info(f"{'[DRY RUN] ' if dry_run else ''}Configurando descarga horaria: {action}")
-
-    with _browser_page(cfg) as page:
-        try:
-            writes = _capture_holding_writes(page)
-            _login(page, cfg)
-            _navigate_to_discharge_schedule(page)
-            _read_current_values(page)
-            _fill_discharge_form(page, prof, discharge_blocked)
-
-            if dry_run:
-                logger.info("[DRY RUN] Valores descarga rellenados — NO se pulsa Escribir")
-            else:
-                _click_write(page)
-                try:
-                    _verify_discharge_written(page, discharge_blocked, prof)
-                except AutomationError as e:
-                    # Un fallo puntual ya visto (2026-11-07 16:00): el inversor no guardó
-                    # los modos y el mismo código funcionó a la primera 1,5 h después.
-                    # Se registra qué contestó el inversor y se reintenta una vez; tras
-                    # la verificación la página ya está releída ("Leer"), así que basta
-                    # con volver a rellenar y escribir.
-                    logger.warning(f"{e} — respuesta del inversor: {_describe_writes(writes)}. Reintentando")
-                    writes.clear()
-                    _fill_discharge_form(page, prof, discharge_blocked)
-                    _click_write(page)
-                    try:
-                        _verify_discharge_written(page, discharge_blocked, prof)
-                    except AutomationError as e2:
-                        raise AutomationError(
-                            f"{e2} (también tras reintentar) — respuesta del inversor: "
-                            f"{_describe_writes(writes)}"
-                        ) from e2
-                state = _load_schedule_state() or _ScheduleState()
-                state.discharge_blocked = discharge_blocked
-                _save_schedule_state(state)
-                logger.info(f"Programación descarga guardada y verificada (blocked={discharge_blocked})")
-
-        except PlaywrightTimeout as e:
-            raise AutomationError(f"Timeout en la interfaz web (6.3.2): {e}") from e
-        except AutomationError:
-            raise
-        except Exception as e:
-            raise AutomationError(f"Error inesperado en automatización descarga: {e}") from e
-
-
-def _fill_discharge_form(page: Page, prof: LabelProfile, discharge_blocked: bool) -> None:
-    """Rellena 6.3.2 con la configuración canónica (libre o bloqueo). No escribe."""
-    if not discharge_blocked:
-        _set_select_by_exact_label(page, prof.disc_prog_1, SCHEDULE_DISABLED)
-        _set_select_by_exact_label(page, prof.disc_prog_2, SCHEDULE_DISABLED)
-        return
-    # La franja Hora On→Off = horas en que la descarga está PERMITIDA.
-    # Prog 1 — Entre semana (L-V): permitir 08:00–23:59 (bloquea el valle 00:00–08:00)
-    _set_select_by_exact_label(page, prof.disc_prog_1, SCHEDULE_WEEKDAY)
-    _set_input_by_index(page, "Hora On",    0, str(DISC_WEEKDAY_ON_H))
-    _set_input_by_index(page, "Minuto On",  0, str(DISC_WEEKDAY_ON_M))
-    _set_input_by_index(page, "Hora Off",   0, str(DISC_WEEKDAY_OFF_H))
-    _set_input_by_index(page, "Minuto Off", 0, str(DISC_WEEKDAY_OFF_M))
-
-    # Prog 2 — Fin de semana (S-D): franja nula 00:00–00:01 (bloquea todo el día)
-    _set_select_by_exact_label(page, prof.disc_prog_2, SCHEDULE_WEEKEND)
-    _set_input_by_index(page, "Hora On",    1, str(DISC_WEEKEND_ON_H))
-    _set_input_by_index(page, "Minuto On",  1, str(DISC_WEEKEND_ON_M))
-    _set_input_by_index(page, "Hora Off",   1, str(DISC_WEEKEND_OFF_H))
-    _set_input_by_index(page, "Minuto Off", 1, str(DISC_WEEKEND_OFF_M))
+    write_verified(cfg, discharge_schedule_write(discharge_blocked, _profile(profile)), dry_run)
+    if not dry_run:
+        state = _load_schedule_state() or _ScheduleState()
+        state.discharge_blocked = discharge_blocked
+        _save_schedule_state(state)
+        logger.info(f"Programación descarga guardada (blocked={discharge_blocked})")
 
 
 def _capture_holding_writes(page: Page) -> list[str]:
@@ -758,34 +804,6 @@ def _discharge_config_is_blocked(page: Page, profile: LabelProfile) -> bool:
     )
 
 
-def _verify_discharge_written(page: Page, intended_blocked: bool, profile: LabelProfile) -> None:
-    """
-    Tras pulsar Escribir, recarga los valores desde el inversor (Leer) y comprueba
-    que 6.3.2 quedó como se pretendía. Lanza AutomationError si no coincide.
-
-    Hasta v1.50 el log [DESPUÉS] reflejaba la *intención*, no el estado real: una
-    escritura que no persistía pasaba desapercibida. Esto cierra ese hueco.
-    """
-    try:
-        page.locator("button.btn-success").click()   # Leer: recarga desde el inversor
-        page.wait_for_load_state("networkidle")
-        page.wait_for_timeout(2000)
-    except Exception as e:
-        logger.warning(f"No se pudo releer 6.3.2 para verificar la escritura: {e}")
-        return
-    if intended_blocked:
-        ok = _discharge_config_is_blocked(page, profile)
-    else:
-        ok = (_get_select_value_by_label(page, profile.disc_prog_1) == SCHEDULE_DISABLED
-              and _get_select_value_by_label(page, profile.disc_prog_2) == SCHEDULE_DISABLED)
-    if not ok:
-        raise AutomationError(
-            "Verificación de 6.3.2 fallida tras Escribir: el inversor no quedó "
-            f"{'BLOQUEADA' if intended_blocked else 'LIBRE'} como se pretendía"
-        )
-    logger.info(f"6.3.2 verificada tras escritura: {'BLOQUEADA' if intended_blocked else 'LIBRE'}")
-
-
 def _read_charge_state(page: Page, profile: LabelProfile) -> tuple[bool, int]:
     """Lee el estado actual de 6.3.1. Devuelve (charge_active, soc_pct)."""
     prog1 = _get_select_value_by_label(page, profile.charge_prog_1)
@@ -828,58 +846,15 @@ def _read_discharge_state(page: Page, profile: LabelProfile) -> tuple[bool, bool
 # ---------------------------------------------------------------------------
 
 LABEL_CHARGE_CURRENT_MAX = "Corriente Máxima de Carga"
+LABEL_SECTION_BATTERY_PARAMS = "Parámetros Batería con BMS"
 
 
-def _navigate_to_battery_params(page: Page) -> None:
-    """Navega a Configuración → Ajustes avanzados → 1.2 Parámetros Batería con BMS."""
-    logger.debug("Navegando a Configuración (1.2 Parámetros Batería con BMS)")
-    _open_ajustes_avanzados(page)
-
-    page.locator("text=Parámetros Batería con BMS").first.click()
-    page.wait_for_load_state("networkidle")
-    page.wait_for_timeout(1000)
-
-    page.locator("button.btn-success").click()   # Leer
-    page.wait_for_load_state("networkidle")
-    page.wait_for_timeout(2000)
-    logger.debug("En pantalla 1.2 Parámetros Batería con BMS")
-
-
-@_serialize_web
 def set_charge_current(cfg: InverterConfig, amps: int, dry_run: bool = False) -> None:
-    """
-    Escribe la corriente máxima de carga de batería (sección 1.2) en amperios (1–66).
-
-    Solo escribe; la verificación read-back la hace el caller por MODBUS (holding
-    40087), que es más fiable que releer la web.
-
-    Args:
-        cfg:     configuración del inversor
-        amps:    corriente máxima de carga (se acota a [1, 66])
-        dry_run: si True, navega y rellena pero NO pulsa Escribir
-    """
+    """Escribe la corriente máxima de carga (1.2), acotada a [1, 66] A, y la verifica
+    por MODBUS (40087). Lanza AutomationError si no queda como se pretendía."""
     amps = max(1, min(66, int(round(amps))))
     logger.info(f"{'[DRY RUN] ' if dry_run else ''}Configurando corriente máxima de carga: {amps} A")
-
-    with _browser_page(cfg) as page:
-        try:
-            _login(page, cfg)
-            _navigate_to_battery_params(page)
-            _read_current_values(page)
-            _set_input_by_exact_label(page, LABEL_CHARGE_CURRENT_MAX, str(amps))
-
-            if dry_run:
-                logger.info("[DRY RUN] Corriente de carga rellenada — NO se pulsa Escribir")
-            else:
-                _click_write(page)
-                logger.info(f"Corriente máxima de carga escrita: {amps} A")
-
-        except PlaywrightTimeout as e:
-            raise AutomationError(f"Timeout en la interfaz web (1.2): {e}") from e
-        except AutomationError:
-            raise
-        except Exception as e:
-            raise AutomationError(f"Error inesperado configurando corriente de carga: {e}") from e
+    write_verified(cfg, charge_current_write(amps), dry_run)
 
 
 # ---------------------------------------------------------------------------
@@ -892,57 +867,16 @@ LABEL_SOC_MIN = "SOC Min: Paro de la descarga de la batería en Autoconsumo"
 LABEL_SOC_RECOVERY = "SOC Recovery: Reinicio de la descarga de la batería en Autoconsumo"
 
 
-def _navigate_to_self_consumption(page: Page) -> None:
-    """Navega a Configuración → Ajustes avanzados → 6.3 y pulsa Leer."""
-    _open_ajustes_avanzados(page)
-    page.locator(f"text={LABEL_SECTION_SELF_CONSUMPTION}").first.click()
-    page.wait_for_load_state("networkidle")
-    page.wait_for_timeout(1000)
-    page.locator("button.btn-success").click()   # Leer
-    page.wait_for_load_state("networkidle")
-    page.wait_for_timeout(2000)
-    logger.debug("En pantalla 6.3 Parámetros Autoconsumo")
-
-
-@_serialize_web
 def set_min_soc(cfg: InverterConfig, min_pct: int, recovery_pct: int,
                 dry_run: bool = False) -> None:
-    """
-    Escribe SOC Min y SOC Recovery (sección 6.3) en una sola escritura.
-
-    Solo escribe; la verificación read-back la hace el caller por MODBUS
-    (40126 / 40131). Con dry_run navega y rellena pero NO pulsa Escribir.
-    """
+    """Escribe SOC Min y SOC Recovery (6.3) en una sola escritura y los verifica por
+    MODBUS (40126 / 40131). Lanza AutomationError si no quedan como se pretendía."""
     if not 0 < min_pct < recovery_pct <= 100:
         raise AutomationError(
             f"Valores inválidos: SOC Min {min_pct}% / SOC Recovery {recovery_pct}%")
     logger.info(f"{'[DRY RUN] ' if dry_run else ''}Configurando SOC Min {min_pct}% "
                 f"(SOC Recovery {recovery_pct}%)")
-
-    with _browser_page(cfg) as page:
-        try:
-            _login(page, cfg)
-            _navigate_to_self_consumption(page)
-            _read_current_values(page)
-            for label in (LABEL_SOC_MIN, LABEL_SOC_RECOVERY):
-                if page.locator("table tr").filter(has_text=label).count() == 0:
-                    raise AutomationError(f"No se encuentra la fila '{label}' en 6.3")
-            _set_input_by_exact_label(page, LABEL_SOC_MIN, str(min_pct))
-            _set_input_by_exact_label(page, LABEL_SOC_RECOVERY, str(recovery_pct))
-
-            if dry_run:
-                logger.info("[DRY RUN] SOC Min rellenado — NO se pulsa Escribir")
-            else:
-                _click_write_confirmed(page, "SOC Min")   # el caller verifica además por MODBUS
-                logger.info(f"SOC Min escrito: {min_pct}% (SOC Recovery {recovery_pct}%) — "
-                            f"confirmado por el inversor")
-
-        except PlaywrightTimeout as e:
-            raise AutomationError(f"Timeout en la interfaz web (6.3): {e}") from e
-        except AutomationError:
-            raise
-        except Exception as e:
-            raise AutomationError(f"Error inesperado configurando SOC Min: {e}") from e
+    write_verified(cfg, min_soc_write(min_pct, recovery_pct), dry_run)
 
 
 # ---------------------------------------------------------------------------
@@ -971,10 +905,10 @@ def read_inverter_schedule(
         try:
             _login(page, cfg)
 
-            _navigate_to_charge_schedule(page)
+            _navigate_to_section(page, "6.3.1")
             charge_active, charge_soc = _read_charge_state(page, prof)
 
-            _navigate_to_discharge_schedule(page)
+            _navigate_to_section(page, "6.3.2")
             _read_current_values(page)   # loguea etiquetas y valores reales para diagnóstico
             discharge_blocked, discharge_recognized = _read_discharge_state(page, prof)
 
@@ -1045,24 +979,3 @@ def read_firmware_version(cfg: InverterConfig) -> Optional[str]:
         except Exception as e:
             logger.warning(f"No se pudo leer la versión de firmware: {e}")
             return None
-
-
-def _navigate_to_discharge_schedule(page: Page) -> None:
-    """Navega a Configuración → Ajustes avanzados → 6.3.2."""
-    logger.debug("Navegando a Configuración (6.3.2)")
-
-    page.screenshot(path="/app/logs/screenshot_after_login.png")
-    logger.debug("Captura guardada en /app/logs/screenshot_after_login.png")
-
-    _open_ajustes_avanzados(page)
-
-    # Clic en 6.3.2
-    page.locator("text=6.3.2").first.click()
-    page.wait_for_load_state("networkidle")
-    page.wait_for_timeout(1000)
-
-    logger.debug("Pulsando Leer")
-    page.locator("button.btn-success").click()
-    page.wait_for_load_state("networkidle")
-    page.wait_for_timeout(2000)
-    logger.debug("En pantalla 6.3.2 Programación Horaria: Descarga de Batería")

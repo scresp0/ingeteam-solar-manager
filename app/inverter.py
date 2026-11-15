@@ -272,6 +272,7 @@ _SCHED_FIRST, _SCHED_COUNT = 58, 76          # bloque 40059–40134, una sola le
 _CHARGE_PROG1_MODE = (100, 5, 2)             # (dirección, bit inicial, nº de bits)
 _CHARGE_PROG2_MODE = (133, 1, 2)
 _CHARGE_SOC_1      = 119                     # 40120 SOC Grid 1 de 6.3.1
+_CHARGE_SOC_2      = 63                      # 40064 SOC Grid 2 de 6.3.1
 _CHARGE_PROG2_OFF  = 62                      # 40063 Hora Off Prog 2 de 6.3.1 (hora·256+min)
 _DISC_PROG1_MODE   = (100, 10, 2)
 _DISC_PROG2_MODE   = (100, 12, 2)
@@ -299,6 +300,7 @@ def decode_schedule(regs: dict[int, int]) -> ScheduleState:
     charge_active = (_bits(regs, _CHARGE_PROG1_MODE) != SCHEDULE_DISABLED
                      or _bits(regs, _CHARGE_PROG2_MODE) != SCHEDULE_DISABLED)
     charge_soc = regs[_CHARGE_SOC_1] if charge_active else 0
+    charge_soc_2 = regs[_CHARGE_SOC_2] if charge_active else 0
     # v2.09: carga de reserva de día valle = Prog 2 (S-D) activa hasta las 23:59
     charge_all_day = (_bits(regs, _CHARGE_PROG2_MODE) == SCHEDULE_WEEKEND
                       and _hhmm(regs[_CHARGE_PROG2_OFF]) == (ALL_DAY_HOUR_OFF, ALL_DAY_MIN_OFF))
@@ -324,10 +326,33 @@ def decode_schedule(regs: dict[int, int]) -> ScheduleState:
     return ScheduleState(
         charge_active=charge_active,
         charge_soc_pct=charge_soc,
+        charge_soc_2_pct=charge_soc_2,
         discharge_blocked=blocked,
         discharge_recognized=recognized,
         charge_all_day=charge_all_day,
     )
+
+
+@_serialize_modbus
+def read_holding(cfg: InverterConfig, addrs: list[int]) -> dict[int, int]:
+    """Lee los holding registers `addrs` (numeración 4xxxx) en UNA lectura del bloque
+    min..max. Devuelve {4xxxx: valor}. Lanza InverterError si falla. La usa
+    `automation.write_verified` para comprobar cada escritura web (v2.12)."""
+    first, last = min(addrs), max(addrs)
+    client = ModbusTcpClient(host=cfg.get_modbus_host(), port=cfg.modbus_port,
+                             timeout=cfg.browser_timeout_seconds)
+    try:
+        if not client.connect():
+            raise InverterError(f"No se pudo conectar al inversor en {cfg.get_modbus_host()}:502")
+        result = client.read_holding_registers(address=first - 40001, count=last - first + 1,
+                                               slave=cfg.modbus_slave)
+        if result.isError():
+            raise InverterError(f"Error MODBUS al leer {first}–{last}: {result}")
+        return dict(enumerate(result.registers, start=first))
+    except ModbusException as e:
+        raise InverterError(f"Error MODBUS: {e}") from e
+    finally:
+        client.close()
 
 
 @_serialize_modbus

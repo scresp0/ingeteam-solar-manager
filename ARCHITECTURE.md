@@ -297,19 +297,10 @@ Valores que el código escribe (constantes `DISC_*` en `automation.py`):
 | `False` | `Desactivado` | `Desactivado` |
 | `True` | *Entre semana (L-V)*, **08:00 → 23:59** (bloquea el valle 00:00–08:00) | *Fin de semana (S-D)*, **00:00 → 00:01** (franja de 1 min → bloqueo de facto 24 h) |
 
-> ⚠️ El *docstring* y el mensaje de log INFO de `set_discharge_schedule` dicen
-> `L-V 00:01–07:59 · S-D 00:01–23:59`, que es **lo contrario** de lo que escriben las
-> constantes. Ver incoherencia **I-2** en la sección 10.
-
-**Verificación read-back:** tras pulsar "Escribir", `_verify_discharge_written` vuelve a
-pulsar "Leer" y comprueba que 6.3.2 quedó exactamente en la configuración pretendida;
-si no coincide, **reintenta una vez** (rellenar + Escribir + verificar) y solo si vuelve a
-fallar lanza `AutomationError` (v1.103). Durante toda la sesión se capturan las respuestas a
-`POST /inverter/holding/write/…` (`_capture_holding_writes`) y, ante un fallo de verificación,
-el WARNING y el error incluyen la petición enviada y lo que contestó el inversor (o «ninguna
-petición de escritura enviada»). Motivo: el 2026-11-07 a las 16:00 la escritura del bloqueo
-no persistió y el mismo código funcionó a la primera 1,5 h después, sin rastro de la causa.
-La lectura (`_read_discharge_state`) devuelve
+**Toda escritura se verifica por MODBUS (v2.12):** ver 7.3, «Escritura verificada».
+Hasta v2.11, 6.3.2 se comprobaba releyendo la web (`_verify_discharge_written`, v1.51,
+con reintento desde v1.103 tras un fallo el 2026-11-07) y 6.3.1 no se comprobaba.
+La lectura web (`_read_discharge_state`, solo para `diag_automation`) devuelve
 además `recognized=False` cuando la configuración activa no es ninguna de las dos
 canónicas, lo que fuerza una reescritura correctiva.
 
@@ -441,8 +432,11 @@ Se emiten dos líneas de log INFO que la web y el email parsean:
 [DESPUÉS] Carga (6.3.1): ACTIVA (SOC 85%) | Descarga (6.3.2): BLOQUEADA
 ```
 
-`[DESPUÉS]` refleja la **intención** para la carga (6.3.1 no tiene read-back); para la
-descarga sí hay verificación real (`_verify_discharge_written`).
+`[DESPUÉS]` solo se escribe si las escrituras pasaron la verificación por MODBUS (v2.12):
+refleja lo que quedó en el inversor. Hasta v2.11, para 6.3.1 reflejaba la intención: el
+2026-11-16 decía `SOC 80%` con SOC Grid 1 en 71. `[ANTES]` muestra los dos SOC de 6.3.1
+si difieren (`ACTIVA (SOC 71% · S-D 80%)`), y `_needs_update` reescribe si cualquiera de
+los dos no coincide con la decisión (hasta v2.11 solo se leía SOC Grid 1).
 
 ### 3.7 Reserva para cortes: SOC mínimo dinámico — `_apply_outage_reserve` (v2.08)
 
@@ -473,12 +467,11 @@ histórico sep–nov, 13 de 73 días con mínimo alto y 6 subidas).
 **Escritura.** `inverter.read_soc_min_levels` lee 40126–40131 por MODBUS; si difieren de
 (SOC Min, SOC Min + `recovery_gap_pct`), `automation.set_min_soc` escribe **los dos** en
 6.3 en una sola escritura (Recovery debe quedar 3–5 puntos por encima de Min, indicación
-del usuario) y se verifica releyendo por MODBUS. ⚠️ `set_min_soc` espera la respuesta de
-`POST /inverter/holding/write/1` (`success` por registro) antes de cerrar el navegador:
-en la prueba en vivo del 2026-11-14, sin esa espera 2 de 3 escrituras no llegaron al
-inversor sin dar error (`_click_write` solo espera a `networkidle` + 2 s; las demás
-escrituras web aún dependen de eso y de su read-back). `inp.min_soc_pct` toma el valor que
-queda realmente, así que la carga de esa misma noche ya cuenta con el mínimo nuevo.
+del usuario) y se verifica por MODBUS como toda escritura (7.3). ⚠️ Las escrituras web
+esperan la respuesta de `POST /inverter/holding/write/1` antes de cerrar el navegador: en
+la prueba en vivo del 2026-11-14, sin esa espera 2 de 3 escrituras no llegaron al inversor
+sin dar error. `inp.min_soc_pct` toma el valor que queda realmente (si la escritura falla,
+el que se relee), así que la carga de esa misma noche ya cuenta con el mínimo nuevo.
 Fallo de lectura, escritura o verificación → `ERROR` y la decisión sigue con el mínimo
 leído; nunca aborta el ciclo. Las revisiones (02:30, 16:00) leen el mínimo del inversor
 como siempre.
@@ -608,13 +601,13 @@ target, calculated, mode = _compute_target_charge_current(...)
 
 si simulate → log y return
 si current == target → log DEBUG y return         # sin churn
-set_charge_current(target)                        # Playwright, sección 1.2
-verify = read_inverter_state()                    # read-back por MODBUS de 40087
+set_charge_current(target)                        # Playwright 1.2 + verificación MODBUS de 40087
 write_charge_current(...)                         # InfluxDB, measurement corriente_carga
 ```
 
 En `dry_run` se registra el cambio en InfluxDB con `dry_run=True, verified=False` y no
-se verifica. En `simulate` no se escribe nada, ni en el inversor ni en InfluxDB.
+se verifica. Si la verificación falla (también tras reintentar) no se registra nada: el
+cambio no fue efectivo. En `simulate` no se escribe nada, ni en el inversor ni en InfluxDB.
 
 ### 5.2 Modos y sus condiciones de frontera
 
@@ -1274,9 +1267,43 @@ empaquetado ha cambiado. `test_schedule_modbus` fija la decodificación.
 
 | Operación | Sección de la web | Función |
 |---|---|---|
-| Escribir programación de carga | **6.3.1** Programación Horaria: Carga de Batería desde Red | `set_charge_schedule` |
-| Escribir programación de descarga | **6.3.2** Programación Horaria: Descarga de Batería | `set_discharge_schedule` (+ read-back) |
-| Escribir corriente máxima de carga | **1.2** Parámetros Batería con BMS, campo "Corriente Máxima de Carga (A)" | `set_charge_current` |
+| Escribir programación de carga | **6.3.1** Programación Horaria: Carga de Batería desde Red | `set_charge_schedule` → `charge_schedule_write` |
+| Escribir programación de descarga | **6.3.2** Programación Horaria: Descarga de Batería | `set_discharge_schedule` → `discharge_schedule_write` |
+| Escribir corriente máxima de carga | **1.2** Parámetros Batería con BMS, campo "Corriente Máxima de Carga (A)" | `set_charge_current` → `charge_current_write` |
+| Escribir SOC Min y SOC Recovery | **6.3** Parámetros Autoconsumo | `set_min_soc` → `min_soc_write` |
+
+**Escritura verificada (v2.12).** Las cuatro escrituras pasan por una sola función,
+`write_verified(cfg, SectionWrite)`. Cada escritura se describe como datos: la sección de
+la web y sus campos (`WebField`: etiqueta, nº de aparición, valor, desplegable o casilla),
+y **cada campo lleva el holding register donde el inversor lo guarda** (`Reg`: dirección
+4xxxx y, si va empaquetado, bits). Las funciones `*_write` construyen esa descripción;
+`set_*` son envoltorios que la pasan a `write_verified` y guardan el JSON de estado.
+
+```
+write_verified:  _web_write (una sesión: login → sección → Leer → rellenar → Escribir)
+                 → inverter.read_holding (una lectura MODBUS del bloque, ~0,3 s)
+                 → ¿cada campo tiene su valor en su registro/bits?
+                     sí → INFO «verificada por MODBUS»
+                     no → WARNING con los campos que no cuadran y lo enviado; reintento
+                          (sesión nueva) → si sigue sin cuadrar, AutomationError
+```
+
+- **Por qué por MODBUS y no por la respuesta de la web:** el botón Escribir solo envía
+  los campos que la página cree cambiados, y la respuesta confirma lo enviado. El
+  2026-11-16 contestó `success` a una escritura de 6.3.1 que dejó SOC Grid 1 en 71 y solo
+  cambió SOC Grid 2; un segundo intento idéntico funcionó. Causa sin identificar: desde
+  v2.12 el mensaje de error incluye lo enviado (`_capture_holding_writes`).
+- Como el registro va en el campo, una escritura nueva no puede quedar sin verificar.
+- Si la web ya tiene todos los valores, no se pulsa Escribir (la espera de la respuesta
+  caducaría) y la verificación decide.
+- Con `dry_run`, solo rellena la web: ni Escribir ni MODBUS.
+- Un fallo de la lectura MODBUS de verificación también es `AutomationError`.
+- `write_verified` no está serializada por `_WEB_LOCK` (solo `_web_write`): así la lectura
+  MODBUS no retiene la web. Las `set_*` tampoco: el lock no es reentrante.
+- Registros: los del mapa de `GET /inverter/map/1`, confirmados en vivo el 2026-11-16
+  (horas de 6.3.1 en 40118/40119 y 40062/40063, hora·256 + minuto). `test_inverter_writes`
+  fija, sección a sección, campo → registro, y lo contrasta con los lectores MODBUS
+  (`decode_schedule`, `read_soc_min_levels`, `read_inverter_state`).
 | Leer ambas programaciones (solo `diag_automation` desde v1.96) | 6.3.1 + 6.3.2 en una sola sesión | `read_inverter_schedule` |
 | Leer versión de firmware | menú **Actualización**, fila "Firmware" | `read_firmware_version` |
 
@@ -1859,6 +1886,7 @@ necesita InfluxDB) y devuelve código de salida agregado. No hay CI.
 | `test_storage` | 59 | Los cuatro dinámicos, el JOIN `ciclo_carga`↔`stats_diarias`, el perfil de consumo por franja y los puntos que se escriben |
 | `test_notifier` | 83 | El email: parseo de las líneas de decisión y de configuración (incluido el «→ alba N%» del one-liner `[CARGA]`, que alimenta la fila «SOC esperado al alba», v1.104), tarjetas (con sus datos como «Etiqueta: valor», v1.105), tabla ANTES/DESPUÉS, HTML y texto plano |
 | `test_scheduler` | 32 | `_parse_hhmm`, qué jobs registra `_register_jobs` para cada config, el fail-safe del `schedule_at` inválido, la reprogramación en caliente y la re-evaluación solo en días valle (v2.00) |
+| `test_inverter_writes` | 53 | Escrituras en el inversor (v2.12): por sección y variante (6.3.1 cargar / reserva de día valle / desactivar, 6.3.2 bloquear / liberar, 6.3 SOC Min, 1.2 corriente), qué campo se rellena y en qué registro y bits se comprueba, contrastado con los lectores MODBUS; `write_verified` (campo perdido → reintento → error con lo enviado, dry_run, MODBUS caído, bits ajenos de 40101); `_needs_update` con SOC Grid 1 ≠ SOC Grid 2 |
 | `test_schedule_modbus` | 11 | `inverter.decode_schedule`: valores reales de AG, estados canónicos y no reconocidos, e independencia de los bits ajenos de 40101/40134 |
 | `test_backup_watch` | 22 | Vigilancia del backup: resumen al arrancar, resultado nuevo a INFO/ERROR, un único email por incidencia (los reintentos no repiten), aviso de backup parado y su repetición cada 24 h, recuperación, fallo previo al arranque, fichero corrupto (v1.101) |
 | `test_solcast` | 23 | `_fetch_forecasts` convierte todo fallo de `requests` (timeouts, no-JSON…) en `SolcastError`; `_get_raw`: caché vigente → API → caché caducada, límite de antigüedad y pausa de reintentos (v1.100); `get_solar_days` agrupa por día y corta en el primero sin cubrir (v2.00) |
@@ -1929,19 +1957,11 @@ peso que los reales.
 de los cuatro parámetros dinámicos durante toda la ventana de calibración
 (`*_window_days`, típicamente 30 días).
 
-### I-2 · El log y el docstring de `set_discharge_schedule` contradicen lo que escribe
+### I-2 · El log y el docstring de `set_discharge_schedule` contradicen lo que escribe — ✅ resuelto en v2.12
 
-`automation.py:524-525` (docstring) y `automation.py:534` (mensaje INFO, que acaba en el
-log, en la web y en el email) dicen:
-
-```
-BLOQUEAR descarga valle (L-V 00:01–07:59 · S-D 00:01–23:59)
-```
-
-Las constantes que realmente se escriben (`automation.py:505-509`) son
-**L-V 08:00–23:59** y **S-D 00:00–00:01**. El texto describe el modelo *anterior a v1.51*,
-en el que la franja se interpretaba como "horas bloqueadas". El código es correcto según
-la semántica verificada; el texto que ve el usuario, no.
+Decían `L-V 00:01–07:59 · S-D 00:01–23:59` (el modelo anterior a v1.51) cuando se
+escribe L-V 08:00–23:59 y S-D 00:00–00:01. Con la reescritura de las escrituras el log
+dice `BLOQUEAR descarga en el valle`, y las franjas viven solo en `discharge_schedule_write`.
 
 ### I-3 · Mismo texto obsoleto en `decision.discharge_summary` — ✅ resuelto en v2.00
 

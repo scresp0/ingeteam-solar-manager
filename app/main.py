@@ -362,21 +362,16 @@ def _apply_outage_reserve(cfg: AppConfig, logger: logging.Logger, inp: DecisionI
 
     dry = cfg.system.dry_run
     try:
-        set_min_soc(cfg.inverter, target, recovery, dry_run=dry)
+        set_min_soc(cfg.inverter, target, recovery, dry_run=dry)   # verifica por MODBUS
     except AutomationError as e:
+        after = read_soc_min_levels(cfg.inverter)
+        if after is not None:
+            inp.min_soc_pct = float(after[0])
         logger.error(f"[SOC MÍN] no se pudo escribir {target}% en el inversor: {e} "
-                     f"— la decisión sigue con {before}%")
+                     f"— la decisión sigue con {inp.min_soc_pct}%")
         return
     if dry:
         logger.info(f"[SOC MÍN] [DRY RUN] {before}% → {target}% · {why} (no escrito)")
-        return
-
-    after = read_soc_min_levels(cfg.inverter)
-    if after != (target, recovery):
-        logger.error(f"[SOC MÍN] verificación MODBUS fallida: se escribió "
-                     f"{target}%/{recovery}% y se lee {after}")
-        if after is not None:
-            inp.min_soc_pct = float(after[0])
         return
     inp.min_soc_pct = float(target)
     logger.info(f"[SOC MÍN] {before}% → {target}% · {why} · SOC Recovery "
@@ -448,6 +443,7 @@ def _needs_update(
         schedule_before is None
         or schedule_before.charge_active != charge.charge_needed
         or (charge.charge_needed and schedule_before.charge_soc_pct != charge_soc_target)
+        or (charge.charge_needed and schedule_before.charge_soc_2_pct not in (None, charge_soc_target))
         or (charge.charge_needed and schedule_before.charge_all_day != charge.valley_reserve)
     )
     discharge_needs_update = (
@@ -1204,33 +1200,15 @@ def run_charge_current_controller(cfg: AppConfig, simulate: bool = False) -> Non
     logger.info(msg)
 
     try:
-        set_charge_current(cfg.inverter, target, dry_run=cfg.system.dry_run)
+        set_charge_current(cfg.inverter, target, dry_run=cfg.system.dry_run)   # verifica por MODBUS
     except AutomationError as e:
         logger.error(f"No se pudo escribir la corriente de carga: {e}")
         return
 
-    if cfg.system.dry_run:
-        _record_charge_current_change(cfg, target, current, calculated, mode, state, now,
-                                      dry_run=True, verified=False)
-        return
-
-    # Verificación read-back por MODBUS (más fiable que releer la web)
-    verified = False
-    try:
-        verify = read_inverter_state(cfg.inverter)
-        if int(round(verify.charge_current_max_a)) == target:
-            logger.info(f"[CORRIENTE] verificada: {target}A aplicada")
-            verified = True
-        else:
-            logger.error(
-                f"[CORRIENTE] verificación FALLIDA: objetivo {target}A, "
-                f"inversor quedó {verify.charge_current_max_a}A"
-            )
-    except InverterError as e:
-        logger.warning(f"No se pudo verificar la corriente de carga por MODBUS: {e}")
-
+    if not cfg.system.dry_run:
+        logger.info(f"[CORRIENTE] verificada: {target}A aplicada")
     _record_charge_current_change(cfg, target, current, calculated, mode, state, now,
-                                  dry_run=False, verified=verified)
+                                  dry_run=cfg.system.dry_run, verified=not cfg.system.dry_run)
 
 
 def _record_charge_current_change(cfg, target, previous, calculated, mode, state, now,
