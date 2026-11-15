@@ -230,12 +230,24 @@ def backup_min_soc(inp: DecisionInput, base_pct: float, cloudy_pct: float) -> Op
     return cloudy_pct if _is_cloudy(inp, 0) else base_pct
 
 
-def _rf(inp: DecisionInput, k: int) -> float:
-    """En un día nublado la realidad cae cerca de p10 y la media dinámica
-    (dominada por días de sol) se queda corta: se usa p10 (v2.07)."""
-    if _is_cloudy(inp, k):
+def day_rf(risk_factor: float, step_per_day: float, k: int,
+           clarity: Optional[float], cloudy_threshold: float) -> float:
+    """rf del día k. En un día nublado la realidad cae cerca de p10 y la media
+    dinámica (dominada por días de sol) se queda corta: se usa p10 (v2.07).
+    Pública para que el dashboard pinte la misma solar que usa la decisión."""
+    if clarity is not None and clarity < cloudy_threshold:
         return 1.0
-    return min(1.0, inp.risk_factor + inp.risk_factor_step_per_day * k)
+    return min(1.0, risk_factor + step_per_day * k)
+
+
+def effective_kwh(p10: float, p50: float, rf: float, bias: float) -> float:
+    """Solar efectiva de una franja: mezcla p10/p50 según rf, calibrada con bias."""
+    return (p10 * rf + p50 * (1.0 - rf)) * bias
+
+
+def _rf(inp: DecisionInput, k: int) -> float:
+    return day_rf(inp.risk_factor, inp.risk_factor_step_per_day, k,
+                  _clarity(inp, k), inp.cloudy_clarity_threshold)
 
 
 def _cons_rate(inp: DecisionInput, end_h: float) -> float:
@@ -255,7 +267,7 @@ def _timeline(inp: DecisionInput, day0: date, start_h: float, horizon: int) -> l
         pv = {}
         if k < len(inp.solar_days):
             for end_h, p10, p50, _p90 in inp.solar_days[k].slots:
-                pv[end_h] = (p10 * rf + p50 * (1.0 - rf)) * inp.solar_bias_factor
+                pv[end_h] = effective_kwh(p10, p50, rf, inp.solar_bias_factor)
         h = SLOT_H
         while h <= 24.0 + 1e-9:
             if k > 0 or h > start_h + 1e-9:
@@ -384,7 +396,7 @@ def _day_solar(inp: DecisionInput, k: int) -> float:
     if k >= len(inp.solar_days):
         return 0.0
     rf = _rf(inp, k)
-    return sum((p10 * rf + p50 * (1.0 - rf)) * inp.solar_bias_factor
+    return sum(effective_kwh(p10, p50, rf, inp.solar_bias_factor)
                for _, p10, p50, _ in inp.solar_days[k].slots)
 
 

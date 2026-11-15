@@ -420,7 +420,7 @@ Además del SOC ring y estados del inversor, muestra dos filas de parámetros de
 
 ### Dashboard — gráfico de forecast
 - Cada franja horaria dividida en **dos barras de mitad de ancho** (gap 1px):
-  - **Izquierda (amber)**: forecast p50 del día mostrado; contorno = rango p90.
+  - **Izquierda (amber)**: en las vistas **Hoy** y **Mañana** (v2.10), la solar efectiva que usa la decisión, `(p10·rf + p50·(1−rf))·bias`, con contorno = p50 crudo de Solcast. La calcula `server._algorithm_solar` con las mismas funciones que `decision.py` (`day_rf`, `effective_kwh`): rf del día k desde `operating_day` (suelo 0: hoy es el día que decidió el ciclo de anoche), p10 si es nublado. Campos `alg_kw`, `total_alg_kwh`, `alg_rf`, `alg_k`, `alg_cloudy`, `alg_clarity`. En días pasados y Sem/Mes, p50 crudo con contorno p90: el rf de entonces no se guardó.
   - **Derecha (verde)**: producción real de ese día. Sin datos → placeholder de 2px invisible.
 - Escala vertical = max(forecast, actual) para comparación justa.
 - Etiqueta de la hora actual en azul/negrita en el eje X (oculta en modo histórico y en vista futura).
@@ -432,7 +432,7 @@ Además del SOC ring y estados del inversor, muestra dos filas de parámetros de
 - **Navegación temporal** (botones `‹`/`›` + pestañas Día/Sem/Mes): llama a `GET /api/solar_history`. En vista semana/mes los valores son medias por hora entre días → los totales son "media/día", no suma del período.
 - **Footer** (siempre visible, separado por `border-top`): tres columnas lado a lado + Pico a la derecha:
   - "Est. Solcast" (amber 18px mono): forecast p50 crudo de Solcast.
-  - "Est. calibrado" (blanco 18px mono): `forecast p50 × solar_bias_factor`. El bias se aplica solo al mostrar; el dato persistido en InfluxDB es siempre el forecast crudo (ver `feedback_raw_data_persistence`). El backend devuelve `total_p50_calibrated_kwh` y `solar_bias_factor` en `/api/forecast` y `/api/solar_history`.
+  - "Est. calibrado" (blanco 18px mono): `forecast p50 × solar_bias_factor`. En Hoy/Mañana pasa a "Est. algoritmo" (`total_alg_kwh`, v2.10). El bias se aplica solo al mostrar; el dato persistido en InfluxDB es siempre el forecast crudo (ver `feedback_raw_data_persistence`). El backend devuelve `total_p50_calibrated_kwh` y `solar_bias_factor` en `/api/forecast` y `/api/solar_history`.
   - "Real" (verde 18px mono): producción real de InfluxDB, o live de `/api/today_solar` si es hoy. "— kWh" en gris si sin datos o vista de mañana.
   - En vistas Sem/Mes las tres etiquetas añaden "(media/día)".
   - `loadTodaySolar()` solo actualiza "Real" y re-renderiza cuando `_isTodayView()`, para no sobreescribir vistas históricas ni la vista de mañana.
