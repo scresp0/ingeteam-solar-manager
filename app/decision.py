@@ -31,6 +31,7 @@ operating_day(now, weekend_days, holidays) → date   (día del tramo a decidir)
 reference_date(night_cutoff_hour) → date            (solo lo usa solcast.py)
 """
 
+import math
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from typing import Optional
@@ -189,6 +190,13 @@ def reference_date(night_cutoff_hour: int = 8) -> date:
     if now.hour < night_cutoff_hour:
         return now.date() - timedelta(days=1)
     return now.date()
+
+
+def soc_setpoint(pct: float) -> int:
+    """SOC objetivo que se escribe en el inversor, que solo admite enteros: el
+    entero más cercano, con los .5 hacia arriba (91,2 → 91; 91,5 → 92). `round()`
+    de Python lleva los .5 al par (92,5 → 92), y el objetivo sale con un decimal."""
+    return int(math.floor(pct + 0.5))
 
 
 def operating_day(now: datetime, weekend_days: list, holidays: list) -> date:
@@ -461,9 +469,12 @@ def _pct_kwh(kwh: float, capacity_kwh: float) -> str:
     return f"{round(kwh / capacity_kwh * 100)}% ({round(kwh, 2)} kWh)"
 
 
+def _dia(p: _Plan) -> str:
+    return f"{_DIAS[p.day.weekday()]} {p.day.strftime('%d/%m')}"
+
+
 def _tramo(p: _Plan) -> str:
-    d = f"{_DIAS[p.day.weekday()]} {p.day.strftime('%d/%m')}"
-    return f"valle {d}" if p.valley else f"noche {d}"
+    return f"valle {_dia(p)}" if p.valley else f"noche {_dia(p)}"
 
 
 def _horizonte(p: _Plan) -> str:
@@ -509,7 +520,9 @@ def charge_oneliner(inp: DecisionInput, result: ChargeDecision) -> str:
     cap = inp.battery_capacity_kwh
     soc = f"SOC {inp.soc_actual_pct:g}% ({round(inp.soc_actual_pct * cap / 100, 1)} kWh)"
     fin = "fin valle" if p.valley else "alba"
-    solar = f"solar efectiva {_pct_kwh(result.solar_effective_kwh, cap)}"
+    # «día»: es el sol del día del tramo (08–24 h o resto del día valle), no el de la
+    # noche, que va justo antes en la línea y confundía (2026-11-17).
+    solar = f"solar efectiva día {_dia(p)} {_pct_kwh(result.solar_effective_kwh, cap)}"
 
     if result.charge_needed:
         reserva = "reserva hasta SOC mín (se libera al llegar) · " if result.valley_reserve else ""

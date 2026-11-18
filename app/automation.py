@@ -54,6 +54,7 @@ from typing import Optional
 from playwright.sync_api import sync_playwright, Page, TimeoutError as PlaywrightTimeout
 
 from app.config import InverterConfig
+from app.decision import soc_setpoint
 
 logger = logging.getLogger(__name__)
 
@@ -539,7 +540,7 @@ def set_charge_schedule(
 ) -> None:
     """Configura 6.3.1 (ver `charge_schedule_write`) y la verifica por MODBUS.
     Lanza AutomationError si no se puede o no queda como se pretendía."""
-    soc = int(round(target_soc_pct)) if charge_needed else 0
+    soc = soc_setpoint(target_soc_pct) if charge_needed else 0
     action = f"SOC objetivo = {soc}%" if charge_needed else "DESACTIVAR carga de red"
     logger.info(f"{'[DRY RUN] ' if dry_run else ''}Configurando carga horaria: {action}")
     write_verified(cfg, charge_schedule_write(charge_needed, soc, _profile(profile),
