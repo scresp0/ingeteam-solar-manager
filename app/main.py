@@ -19,6 +19,7 @@ Re-evaluación (run_recheck), ejecutada a cada hora de tariff.schedule_recheck_a
   ciclo_carga (rompería el JOIN con stats_diarias).
 """
 
+import json
 import logging
 import sys
 from dataclasses import dataclass
@@ -31,7 +32,7 @@ from app.inverter import (
     read_inverter_state, read_schedule_state, read_soc_min_levels, InverterError, InverterState,
 )
 from app.decision import (
-    DecisionInput, DaySolar, decide, decision_summary, operating_day,
+    DecisionInput, DaySolar, decide, decision_summary, operating_day, soc_setpoint,
     charge_oneliner, discharge_oneliner, backup_min_soc,
     SolarForecast, ChargeDecision, DischargeDecision,
 )
@@ -94,77 +95,50 @@ def _battery_capacity_kwh(cfg: AppConfig, state: InverterState | None) -> float:
     return cfg.installation.battery_capacity_kwh
 
 
-def _collect_decision_inputs(
-    cfg: AppConfig, logger: logging.Logger,
-) -> tuple[DecisionInput, InverterState | None, list[dict]]:
-    """
-    Recoge previsión Solcast, lee MODBUS y parámetros dinámicos.
-    Devuelve el DecisionInput listo para decision.decide,
-    junto con el estado del inversor (o None si falló) y los intervalos
-    del día 1 de Solcast (para write_half_hour_forecast).
-    """
-    # 1. Previsión solar del horizonte, desde el día del tramo valle que se decide
-    from datetime import datetime, timedelta
-    from zoneinfo import ZoneInfo
-    now = datetime.now(ZoneInfo(cfg.system.timezone)).replace(tzinfo=None)
-    day0 = operating_day(now, cfg.tariff.weekend_days, cfg.tariff.holidays)
-    horizon = cfg.charging.horizon_days
-    intervals_day1: list[dict] = []
-    if cfg.system.dry_run:
-        solar_days = [DaySolar.from_totals(day0 + timedelta(days=k), 10.0, 20.0, 30.0)
-                      for k in range(horizon)]
-        logger.info(f"DRY RUN: previsión ficticia de 10/20/30 kWh para {horizon} días")
-    else:
-        try:
-            logger.info("Obteniendo previsión solar de Solcast...")
-            solar_days = get_solar_days(cfg.solcast, day0, horizon, cfg.system.timezone)
-            intervals_day1 = get_day1_intervals(
-                cfg.solcast, cfg.system.timezone, cfg.tariff.night_cutoff_hour)
-        except SolcastError as e:
-            logger.error(f"Error al obtener previsión solar: {e}")
-            logger.warning("Usando previsión conservadora de 0 kWh (solo el día del tramo) como fallback")
-            solar_days = [DaySolar(day0, [])]
-    forecast_day1 = solar_days[0].totals()
-    forecast_day2 = solar_days[1].totals() if len(solar_days) > 1 else SolarForecast(0.0, 0.0, 0.0)
+# Parámetros calibrados que fija el ciclo de las 23:55 y reutilizan las
+# re-evaluaciones del mismo tramo (v2.13). Los nombres son campos de DecisionInput.
+_CYCLE_PARAM_KEYS = ("daily_consumption_kwh", "night_consumption_kwh",
+                     "risk_factor", "solar_bias_factor", "clear_sky_kwh")
 
-    # 2. Estado actual del inversor vía MODBUS
-    state: InverterState | None = None
-    soc_actual = 50.0
+
+def _cycle_params_path(cfg: AppConfig) -> Path:
+    return Path(cfg.system.log_file).parent / "decision_params.json"
+
+
+def _save_cycle_params(cfg: AppConfig, logger: logging.Logger, inp: DecisionInput) -> None:
+    day0 = operating_day(inp.now, cfg.tariff.weekend_days, cfg.tariff.holidays)
+    data = {"day": day0.isoformat(), **{k: getattr(inp, k) for k in _CYCLE_PARAM_KEYS}}
     try:
-        logger.info("Leyendo estado del inversor vía MODBUS...")
-        state = read_inverter_state(cfg.inverter)
-        logger.info(
-            f"Inversor: {state.inverter_status} | "
-            f"Batería: {state.battery_status} | "
-            f"SOC: {state.soc_pct}%"
-        )
-        soc_actual = state.soc_pct
-    except InverterError as e:
-        host = cfg.inverter.get_modbus_host()
-        logger.error(
-            f"No se pudo conectar al inversor en {host}:{cfg.inverter.modbus_port} — "
-            f"comprueba que está encendido y accesible. Detalle: {e}"
-        )
-        logger.warning("Usando SOC=50% como fallback conservador")
+        _cycle_params_path(cfg).write_text(json.dumps(data))
+    except OSError as e:
+        logger.warning(f"No se pudieron guardar los parámetros del ciclo: {e}")
 
-    # min_soc: del inversor si disponible, si no del config
-    min_soc = cfg.charging.min_soc_pct
-    if state is not None and state.min_soc_pct > 0:
-        min_soc = state.min_soc_pct
-        logger.info(f"SOC mínimo leído del inversor: {min_soc}% (config: {cfg.charging.min_soc_pct}%)")
 
-    # capacidad: del inversor si disponible, si no del config
-    battery_capacity = _battery_capacity_kwh(cfg, state)
-    if state is not None and state.battery_capacity_kwh > 0:
-        logger.info(
-            f"Capacidad batería leída del inversor: {battery_capacity} kWh "
-            f"(config: {cfg.installation.battery_capacity_kwh} kWh)"
-        )
-    else:
-        logger.warning(
-            f"Capacidad batería no disponible en el inversor — usando config: {battery_capacity} kWh"
-        )
+def _load_cycle_params(cfg: AppConfig, logger: logging.Logger, day0) -> dict | None:
+    """Parámetros del ciclo de las 23:55 si son del tramo `day0`; si no, None."""
+    try:
+        data = json.loads(_cycle_params_path(cfg).read_text())
+        if data["day"] != day0.isoformat():
+            raise ValueError(f"son del tramo {data['day']}")
+        params = {k: data[k] for k in _CYCLE_PARAM_KEYS}
+    except FileNotFoundError:
+        logger.info("Sin parámetros del ciclo de las 23:55 — se recalculan")
+        return None
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        logger.info(f"Parámetros del ciclo de las 23:55 no utilizables ({e}) — se recalculan")
+        return None
+    logger.info(
+        "Parámetros del ciclo de las 23:55 (mismo tramo): "
+        f"consumo nocturno {params['night_consumption_kwh']} kWh · "
+        f"diario {params['daily_consumption_kwh']} kWh · rf {params['risk_factor']} · "
+        f"calibración solar {params['solar_bias_factor']} · "
+        f"cielo despejado {params['clear_sky_kwh']} kWh"
+    )
+    return params
 
+
+def _calibration_params(cfg: AppConfig, logger: logging.Logger, solar_days: list) -> dict:
+    """Consumos, risk factor, calibración solar y cielo despejado desde InfluxDB."""
     # 3. Consumo nocturno dinámico
     night_consumption_kwh = cfg.charging.night_consumption_kwh
     avg_night = get_avg_night_consumption(
@@ -298,16 +272,105 @@ def _collect_decision_inputs(
                 f"· nublado < {cfg.charging.cloudy_clarity_threshold}"
             )
 
+    return {"daily_consumption_kwh": daily_consumption_kwh,
+            "night_consumption_kwh": night_consumption_kwh,
+            "risk_factor": risk_factor, "solar_bias_factor": solar_bias,
+            "clear_sky_kwh": clear_sky}
+
+
+def _collect_decision_inputs(
+    cfg: AppConfig, logger: logging.Logger, reuse_cycle_params: bool = False,
+) -> tuple[DecisionInput, InverterState | None, list[dict]]:
+    """
+    Recoge previsión Solcast, lee MODBUS y parámetros dinámicos.
+    Con `reuse_cycle_params` (re-evaluaciones) los parámetros calibrados son los
+    que guardó el ciclo de las 23:55 para el mismo tramo, si los hay.
+    Devuelve el DecisionInput listo para decision.decide,
+    junto con el estado del inversor (o None si falló) y los intervalos
+    del día 1 de Solcast (para write_half_hour_forecast).
+    """
+    # 1. Previsión solar del horizonte, desde el día del tramo valle que se decide
+    from datetime import datetime, timedelta
+    from zoneinfo import ZoneInfo
+    now = datetime.now(ZoneInfo(cfg.system.timezone)).replace(tzinfo=None)
+    day0 = operating_day(now, cfg.tariff.weekend_days, cfg.tariff.holidays)
+    horizon = cfg.charging.horizon_days
+    intervals_day1: list[dict] = []
+    if cfg.system.dry_run:
+        solar_days = [DaySolar.from_totals(day0 + timedelta(days=k), 10.0, 20.0, 30.0)
+                      for k in range(horizon)]
+        logger.info(f"DRY RUN: previsión ficticia de 10/20/30 kWh para {horizon} días")
+    else:
+        try:
+            logger.info("Obteniendo previsión solar de Solcast...")
+            solar_days = get_solar_days(cfg.solcast, day0, horizon, cfg.system.timezone)
+            intervals_day1 = get_day1_intervals(
+                cfg.solcast, cfg.system.timezone, cfg.tariff.night_cutoff_hour)
+        except SolcastError as e:
+            logger.error(f"Error al obtener previsión solar: {e}")
+            logger.warning("Usando previsión conservadora de 0 kWh (solo el día del tramo) como fallback")
+            solar_days = [DaySolar(day0, [])]
+    forecast_day1 = solar_days[0].totals()
+    forecast_day2 = solar_days[1].totals() if len(solar_days) > 1 else SolarForecast(0.0, 0.0, 0.0)
+
+    # 2. Estado actual del inversor vía MODBUS
+    state: InverterState | None = None
+    soc_actual = 50.0
+    try:
+        logger.info("Leyendo estado del inversor vía MODBUS...")
+        state = read_inverter_state(cfg.inverter)
+        logger.info(
+            f"Inversor: {state.inverter_status} | "
+            f"Batería: {state.battery_status} | "
+            f"SOC: {state.soc_pct}%"
+        )
+        soc_actual = state.soc_pct
+    except InverterError as e:
+        host = cfg.inverter.get_modbus_host()
+        logger.error(
+            f"No se pudo conectar al inversor en {host}:{cfg.inverter.modbus_port} — "
+            f"comprueba que está encendido y accesible. Detalle: {e}"
+        )
+        logger.warning("Usando SOC=50% como fallback conservador")
+
+    # min_soc: del inversor si disponible, si no del config
+    min_soc = cfg.charging.min_soc_pct
+    if state is not None and state.min_soc_pct > 0:
+        min_soc = state.min_soc_pct
+        logger.info(f"SOC mínimo leído del inversor: {min_soc}% (config: {cfg.charging.min_soc_pct}%)")
+
+    # capacidad: del inversor si disponible, si no del config
+    battery_capacity = _battery_capacity_kwh(cfg, state)
+    if state is not None and state.battery_capacity_kwh > 0:
+        logger.info(
+            f"Capacidad batería leída del inversor: {battery_capacity} kWh "
+            f"(config: {cfg.installation.battery_capacity_kwh} kWh)"
+        )
+    else:
+        logger.warning(
+            f"Capacidad batería no disponible en el inversor — usando config: {battery_capacity} kWh"
+        )
+
+    # 3–4. Parámetros calibrados desde InfluxDB. En las re-evaluaciones se
+    # reutilizan los del ciclo de las 23:55 del mismo tramo (v2.13): las medias
+    # cambian a las 00:30, cuando el backfill guarda el día anterior, y eso
+    # movía el objetivo de carga sin que hubiera pasado nada en la noche
+    # (17-nov: 86 % → 89 %). La re-evaluación solo debe reaccionar a lo nuevo:
+    # el SOC real, que ya recoge el consumo de la noche, y la previsión.
+    params = _load_cycle_params(cfg, logger, day0) if reuse_cycle_params else None
+    if params is None:
+        params = _calibration_params(cfg, logger, solar_days)
+
     # 5. Construir input compartido por ambas decisiones
     inp = DecisionInput(
         forecast_day1=forecast_day1,
         forecast_day2=forecast_day2,
         soc_actual_pct=soc_actual,
         battery_capacity_kwh=battery_capacity,
-        daily_consumption_kwh=daily_consumption_kwh,
-        night_consumption_kwh=night_consumption_kwh,
-        risk_factor=risk_factor,
-        solar_bias_factor=solar_bias,
+        daily_consumption_kwh=params["daily_consumption_kwh"],
+        night_consumption_kwh=params["night_consumption_kwh"],
+        risk_factor=params["risk_factor"],
+        solar_bias_factor=params["solar_bias_factor"],
         min_soc_pct=min_soc,
         max_soc_pct=cfg.charging.max_soc_pct,
         safety_margin_kwh=cfg.charging.safety_margin_kwh,
@@ -317,7 +380,7 @@ def _collect_decision_inputs(
         solar_days=solar_days,
         risk_factor_step_per_day=cfg.charging.risk_factor_step_per_day,
         battery_roundtrip_efficiency=cfg.charging.battery_roundtrip_efficiency,
-        clear_sky_kwh=clear_sky,
+        clear_sky_kwh=params["clear_sky_kwh"],
         cloudy_clarity_threshold=cfg.charging.cloudy_clarity_threshold,
     )
 
@@ -438,7 +501,7 @@ def _needs_update(
 ) -> tuple[bool, bool, int]:
     """Determina si hay que reconfigurar carga/descarga.
     Devuelve (charge_needs_update, discharge_needs_update, charge_soc_target)."""
-    charge_soc_target = int(round(charge.target_soc_pct)) if charge.charge_needed else 0
+    charge_soc_target = soc_setpoint(charge.target_soc_pct) if charge.charge_needed else 0
     charge_needs_update = (
         schedule_before is None
         or schedule_before.charge_active != charge.charge_needed
@@ -546,6 +609,7 @@ def _run(cfg: AppConfig, logger: logging.Logger, notifier: CycleEmailNotifier) -
         logger.info("Modo DRY RUN activo — no se modificará el inversor")
 
     inp, state, intervals_day1 = _collect_decision_inputs(cfg, logger)
+    _save_cycle_params(cfg, logger, inp)
     _apply_outage_reserve(cfg, logger, inp)
 
     charge, discharge = decide(inp, dry_run=cfg.system.dry_run)
@@ -604,6 +668,10 @@ def run_recheck(cfg: AppConfig) -> bool:
     consumo de la tarde no se descuenta y la decisión sale optimista (el ciclo
     de las 23:55 es el canónico).
 
+    Desde v2.13 los parámetros calibrados (consumos, rf, calibración, cielo
+    despejado) son los que fijó el ciclo de las 23:55 para el mismo tramo: lo
+    nuevo es solo el SOC real y la previsión.
+
     NO escribe ciclo_carga ni stats en InfluxDB: el ciclo de las 23:55 ya lo hizo
     y un segundo ciclo_carga del mismo día tendría timestamp en madrugada UTC,
     cuyo JOIN con stats_diarias (forecast_date = UTC.date()+1) apuntaría al día
@@ -620,7 +688,7 @@ def _run_recheck(cfg: AppConfig, logger: logging.Logger, notifier: CycleEmailNot
     if cfg.system.dry_run:
         logger.info("Modo DRY RUN activo — no se modificará el inversor")
 
-    inp, _state, _intervals = _collect_decision_inputs(cfg, logger)
+    inp, _state, _intervals = _collect_decision_inputs(cfg, logger, reuse_cycle_params=True)
 
     charge, discharge = decide(inp, dry_run=cfg.system.dry_run)
 

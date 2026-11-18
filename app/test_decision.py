@@ -11,6 +11,7 @@ from app.decision import (
     DaySolar, DecisionInput, decide, decision_summary,
     charge_oneliner, discharge_oneliner,
     is_valley_day, operating_day, reference_date, _day_solar, _plan, backup_min_soc,
+    soc_setpoint,
 )
 
 # ---------------------------------------------------------------------------
@@ -390,6 +391,12 @@ check("el resumen lista los cuatro días", all(x in s for x in ("dom 08/11", "lu
 d0 = DaySolar.from_totals(date(2026, 11, 8), 3.0, 6.0, 9.0)
 check("DaySolar.from_totals conserva los totales",
       (d0.totals().p10, d0.totals().p50, d0.totals().p90) == (3.0, 6.0, 9.0), d0.totals())
+
+
+# SOC objetivo que se escribe en el inversor: entero más cercano, .5 hacia arriba
+for calc, esperado in [(91.2, 91), (91.5, 92), (92.5, 93), (90.5, 91), (88.6, 89),
+                       (91.49, 91), (100.0, 100)]:
+    check(f"soc_setpoint({calc}) = {esperado}", soc_setpoint(calc) == esperado, soc_setpoint(calc))
 
 
 # ---------------------------------------------------------------------------

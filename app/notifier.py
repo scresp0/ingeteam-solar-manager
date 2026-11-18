@@ -73,7 +73,7 @@ def _parse_decision(log: str) -> tuple:
             if m:
                 soc = float(m.group(1))
         # Solar efectiva (valor ponderado p10/p50 que usa el algoritmo)
-        m = re.search(r'solar efectiva [\d.]+% \(([\d.]+) kWh\)', line)
+        m = re.search(r'solar efectiva (?:día \S+ \d{2}/\d{2} )?[\d.]+% \(([\d.]+) kWh\)', line)
         if m:
             forecast = float(m.group(1))
         # Fallback: p50 de Solcast (días valle, donde el one-liner no incluye solar efectiva)
@@ -308,6 +308,7 @@ _DETAIL_LABELS = [
     (re.compile(r'^(→ )?SOC (?=[\d.])'),         r'\1SOC: '),
     (re.compile(r'→ alba (?=[\d.])'),            '→ Alba: '),
     (re.compile(r'→ fin valle (?=[\d.])'),       '→ Fin Valle: '),
+    (re.compile(r'^solar efectiva día (\S+ \d{2}/\d{2}) '), r'Solar Efectiva (día \1): '),
     (re.compile(r'^solar efectiva (?=[\d.])'),   'Solar Efectiva: '),
     (re.compile(r'^déficit día2 (?=[-\d.])'),    'Déficit Día2: '),
     (re.compile(r'^déficit (?=[-\d.])'),         'Déficit: '),
@@ -434,7 +435,8 @@ def _build_html(
         rows += _kv_row("SOC batería", f"{soc:.0f}%", bar_color)
     tramo, next_label, next_p50 = _parse_forecast_context(log_content)
     if forecast is not None:
-        label = f"Solar efectiva ({tramo})" if tramo else "Solar efectiva"
+        # Sol del DÍA del tramo, no de la noche: «noche mar 17/11» → «día mar 17/11».
+        label = f"Solar efectiva (día {tramo.split(' ', 1)[1]})" if tramo else "Solar efectiva"
         rows += _kv_row(label, f"{forecast:.1f} kWh")
     if next_p50 is not None:
         rows += _kv_row(f"Previsión Solcast {next_label} (p50)", f"{next_p50:.1f} kWh")

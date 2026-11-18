@@ -195,7 +195,8 @@ def test_tarjetas_decision():
     for nombre, kw in escenarios.items():
         html = _render_decision_cards(log_de_ciclo(**kw)[0], True)
         check(f"{nombre}: «SOC: »", "SOC: " in html, html)
-        check(f"{nombre}: «Solar Efectiva: »", "Solar Efectiva: " in html, html)
+        check(f"{nombre}: «Solar Efectiva (día …): »",
+              re.search(r"Solar Efectiva \(día \S+ \d{2}/\d{2}\): ", html), html)
         check(f"{nombre}: no queda ninguna etiqueta sin «: »",
               not re.search(r"▸</span>(SOC|solar efectiva|déficit|energía fin) ", html.replace("&#9656;", "▸")),
               html)
@@ -276,7 +277,8 @@ def test_html_completo():
     check("la fila del alba va justo tras el consumo nocturno",
           html.index("Consumo nocturno") < html.index("SOC esperado al alba") < html.index("Risk factor"))
     # La solar efectiva es la del día del tramo (v2.00), no necesariamente «mañana».
-    check("fila de solar efectiva con su tramo", "Solar efectiva (noche vie 21/08)" in html)
+    check("fila de solar efectiva con el día del tramo", "Solar efectiva (día vie 21/08)" in html)
+    check("la solar efectiva no dice «noche»", "Solar efectiva (noche" not in html)
     check("ya no dice «mañana» en la solar efectiva", "Solar efectiva mañana" not in html)
     check("fila con la previsión del día siguiente al tramo",
           "Previsión Solcast sáb 22/08 (p50)" in html)

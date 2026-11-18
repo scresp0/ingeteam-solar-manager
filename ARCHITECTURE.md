@@ -255,6 +255,11 @@ invierno y cargaba de red cada noche: descartado antes de desplegar.
 resto» (probado el 2026-11-08, ver §7.3): bloquear es bloquear el tramo entero. El
 criterio de costes elige entre los dos extremos.
 
+**SOC objetivo entero.** `target_soc_pct` sale con un decimal, pero el inversor solo
+admite enteros: se escribe el entero más cercano con los .5 hacia arriba
+(`decision.soc_setpoint`, v2.13; 91,2 → 91, 91,5 → 92). Hasta v2.12 era `round()`, que
+lleva los .5 al par (92,5 → 92, 90,5 → 90).
+
 **Números del caso que lo motivó** (SOC 89 % el sábado a las 23:55; domingo 6,7 /
 lunes 4,8 / martes 2,0 kWh de p50): bloquear el domingo ahorra ~0,6 kWh de red; el
 domingo a las 16:00 sigue bloqueando; el domingo a las 23:55 bloquea la noche del lunes
@@ -325,6 +330,21 @@ tarde, peor que el ciclo de las 23:55.
 con el SOC del momento (que ya incorpora consumo y producción reales), lee el estado
 real del inversor y **solo reconfigura si difiere**. Si no hay cambios y no es
 `dry_run`, llama a `notifier.discard()` y sale sin enviar email.
+
+**Parámetros calibrados del ciclo (v2.13).** El ciclo de las 23:55 guarda en
+`logs/decision_params.json` el tramo que decide y los parámetros que salen de InfluxDB
+(consumo nocturno, diario —nocturno + 08–24 h—, risk factor, calibración solar y cielo
+despejado). Cada re-evaluación del **mismo tramo** los reutiliza en vez de recalcularlos
+(`_collect_decision_inputs(reuse_cycle_params=True)`); si no existen, son de otro tramo o
+están corruptos, recalcula como antes. Lo único nuevo en la re-evaluación es el SOC real
+—que ya recoge el consumo de la noche— y la previsión de Solcast.
+*Por qué:* el sentido de las 02:30 es reaccionar si la noche ha consumido más de lo
+previsto. Pero a las 00:30 el backfill guarda el día anterior, las medias cambian y el
+objetivo de carga se movía sin que la noche tuviera nada que ver: 17-nov 86 → 89 %
+(el lunes 16 consumió mucho: 08–24 h 8,73 → 9,19 kWh, calibración 0,776 → 0,747),
+18-nov 89 → 92 %. Además, cargando, gastar más de noche no cambia el objetivo: el
+inversor carga hasta él desde donde esté. Revisado sobre las noches 9–18 nov: de cuatro
+cambios a las 02:30, ninguno vino del consumo nocturno.
 
 **Qué NO hace:** no escribe en InfluxDB — ni `ciclo_carga`, ni `stats_diarias`, ni
 `solar_media_hora`. El motivo, según el docstring: un segundo `ciclo_carga` del mismo
@@ -1889,6 +1909,7 @@ necesita InfluxDB) y devuelve código de salida agregado. No hay CI.
 | `test_inverter_writes` | 53 | Escrituras en el inversor (v2.12): por sección y variante (6.3.1 cargar / reserva de día valle / desactivar, 6.3.2 bloquear / liberar, 6.3 SOC Min, 1.2 corriente), qué campo se rellena y en qué registro y bits se comprueba, contrastado con los lectores MODBUS; `write_verified` (campo perdido → reintento → error con lo enviado, dry_run, MODBUS caído, bits ajenos de 40101); `_needs_update` con SOC Grid 1 ≠ SOC Grid 2 |
 | `test_schedule_modbus` | 11 | `inverter.decode_schedule`: valores reales de AG, estados canónicos y no reconocidos, e independencia de los bits ajenos de 40101/40134 |
 | `test_backup_watch` | 22 | Vigilancia del backup: resumen al arrancar, resultado nuevo a INFO/ERROR, un único email por incidencia (los reintentos no repiten), aviso de backup parado y su repetición cada 24 h, recuperación, fallo previo al arranque, fichero corrupto (v1.101) |
+| `test_cycle_params` | 15 | Las re-evaluaciones reutilizan los parámetros calibrados del ciclo de las 23:55 del mismo tramo sin consultar InfluxDB; otro tramo, fichero ausente o corrupto → se recalculan (v2.13) |
 | `test_solcast` | 23 | `_fetch_forecasts` convierte todo fallo de `requests` (timeouts, no-JSON…) en `SolcastError`; `_get_raw`: caché vigente → API → caché caducada, límite de antigüedad y pausa de reintentos (v1.100); `get_solar_days` agrupa por día y corta en el primero sin cubrir (v2.00) |
 
 **Cómo se prueban `storage` y `notifier` sin sus dependencias** (v1.86):
