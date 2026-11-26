@@ -505,6 +505,9 @@ def write_verified(cfg: InverterConfig, w: SectionWrite, dry_run: bool = False,
     quedó como se pretendía, reintenta una vez (sesión nueva) y, si sigue igual,
     lanza AutomationError con lo que se envió al inversor. Con dry_run solo rellena.
 
+    Un error de la web en el primer intento (p. ej. el timeout del 2026-11-19 en 6.3.2)
+    cuenta igual: se comprueba por MODBUS y, si no quedó, se reintenta.
+
     `web_write`/`read_regs` se inyectan en los tests; por defecto, Playwright y
     `inverter.read_holding`."""
     web_write = web_write or _web_write
@@ -512,7 +515,15 @@ def write_verified(cfg: InverterConfig, w: SectionWrite, dry_run: bool = False,
         from app.inverter import read_holding as read_regs   # diferido: inverter importa de aquí
     msg = ""
     for attempt in (1, 2):
-        sent = web_write(cfg, w, dry_run)
+        try:
+            sent = web_write(cfg, w, dry_run)
+        except AutomationError as e:
+            # Un fallo de la web (timeout, Escribir que no se habilita…) no dice si la
+            # escritura llegó: se mira en MODBUS y, si no cuadra, se reintenta.
+            if dry_run or attempt == 2:
+                raise
+            logger.warning(f"{w.what}: {e} — compruebo por MODBUS")
+            sent = [f"error en la web: {e}"]
         if dry_run:
             return
         try:
@@ -628,9 +639,8 @@ def _read_current_values(page: Page) -> None:
 def _click_write(page: Page) -> None:
     """Pulsa el botón Escribir vía JavaScript (evita comprobación de disabled)."""
     logger.debug("Pulsando Escribir")
-    # btn-warning = botón Escribir — usar JS para ignorar el atributo disabled
-    # (Vue lo marca disabled hasta que se hace Leer, pero tras rellenar los campos
-    #  el estado interno de Vue ya está actualizado aunque el DOM tarde en reflejarlo)
+    # btn-warning = botón Escribir, pulsado por JS. Vue lo tiene disabled hasta que
+    # cambia algún campo; `_click_write_confirmed` espera antes a que se habilite.
     page.evaluate("""
         () => {
             const btn = document.querySelector('button.btn-warning');
@@ -645,6 +655,9 @@ def _click_write(page: Page) -> None:
     logger.debug("Escribir completado")
 
 
+_WRITE_ENABLE_TIMEOUT_MS = 10000
+
+
 def _click_write_confirmed(page: Page, what: str) -> None:
     """Pulsa Escribir y espera la respuesta de `POST /inverter/holding/write/`
     antes de devolver (y de que el caller cierre el navegador). Lanza
@@ -652,7 +665,20 @@ def _click_write_confirmed(page: Page, what: str) -> None:
 
     Sin esta espera, en las pruebas en vivo del 2026-11-14 2 de 3 escrituras de
     SOC Min no llegaron al inversor y no dieron ningún error: `_click_write` solo
-    espera a networkidle + 2 s."""
+    espera a networkidle + 2 s.
+
+    Antes espera a que Escribir esté habilitado: Vue lo habilita en cuanto cambia un
+    campo (comprobado el 2026-11-20). Si no se habilita, la web no registró lo
+    rellenado y el clic no envía nada (2026-11-19: timeout de 15 s esperando la
+    respuesta, con los valores antiguos en pantalla)."""
+    try:
+        page.wait_for_function(
+            "() => { const b = document.querySelector('button.btn-warning');"
+            " return !!b && !b.disabled; }", timeout=_WRITE_ENABLE_TIMEOUT_MS)
+    except PlaywrightTimeout:
+        raise AutomationError(
+            f"{what}: el botón Escribir sigue deshabilitado tras rellenar los campos "
+            f"(la web no registró el cambio); no se envía nada") from None
     with page.expect_response(lambda r: "/inverter/holding/write/" in r.url,
                               timeout=15000) as resp_info:
         _click_write(page)

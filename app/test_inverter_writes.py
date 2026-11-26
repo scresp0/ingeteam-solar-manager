@@ -199,13 +199,19 @@ class FakeInverter:
     """Web + MODBUS simulados. `lose` = campos que el inversor NO guarda en cada
     intento (lista por intento), como SOC Grid 1 el 2026-11-16."""
 
-    def __init__(self, regs, lose=()):
+    def __init__(self, regs, lose=(), web_errors=0, applied_despite_error=False):
         self.regs, self.lose, self.web_calls, self.reads = dict(regs), list(lose), [], 0
+        self.web_errors, self.applied_despite_error = web_errors, applied_despite_error
 
     def web_write(self, cfg, w, dry_run):
         self.web_calls.append(dry_run)
         if dry_run:
             return []
+        if self.web_errors:
+            self.web_errors -= 1
+            if self.applied_despite_error:
+                self.regs = encode(w, self.regs)
+            raise AutomationError("Timeout en la interfaz web: waiting for event \"response\"")
         lost = self.lose.pop(0) if self.lose else set()
         kept = SectionWrite(w.what, w.section, tuple(f for f in w.fields if f.label not in lost))
         self.regs = encode(kept, self.regs)
@@ -258,6 +264,34 @@ def test_write_verified():
         check("MODBUS caído al verificar → AutomationError", "sin error", "AutomationError")
     except AutomationError as e:
         check("MODBUS caído al verificar → AutomationError", "no se pudo verificar" in str(e), True)
+
+    # El caso del 2026-11-19: la web da timeout y no escribe nada la 1.ª vez.
+    inv = FakeInverter(before, web_errors=1)
+    write_verified(None, w, web_write=inv.web_write, read_regs=inv.read_regs)
+    check("error de la web la 1.ª vez: se comprueba por MODBUS y se reintenta",
+          (len(inv.web_calls), inv.reads), (2, 2))
+    check("error de la web la 1.ª vez: queda en 80 tras el reintento", inv.regs[40120], 80)
+
+    inv = FakeInverter(before, web_errors=1, applied_despite_error=True)
+    write_verified(None, w, web_write=inv.web_write, read_regs=inv.read_regs)
+    check("error de la web pero la escritura llegó: no reintenta",
+          (len(inv.web_calls), inv.reads), (1, 1))
+
+    inv = FakeInverter(before, web_errors=2)
+    try:
+        write_verified(None, w, web_write=inv.web_write, read_regs=inv.read_regs)
+        check("error de la web dos veces → AutomationError", "sin error", "AutomationError")
+    except AutomationError as e:
+        check("error de la web dos veces → AutomationError", "Timeout" in str(e), True)
+    check("error de la web dos veces: solo dos sesiones", len(inv.web_calls), 2)
+
+    inv = FakeInverter(before, web_errors=1)
+    try:
+        write_verified(None, w, dry_run=True, web_write=lambda c, x, d: (_ for _ in ()).throw(
+            AutomationError("fallo")), read_regs=inv.read_regs)
+        check("dry_run con error de la web → AutomationError sin reintento", "sin error", "error")
+    except AutomationError:
+        check("dry_run con error de la web → AutomationError sin reintento", inv.reads, 0)
 
     # Otros bits de 40101 cambian por su cuenta (tipo de red, 6.3.3…): no son error.
     inv = FakeInverter(before)
