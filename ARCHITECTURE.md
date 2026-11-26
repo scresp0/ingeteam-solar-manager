@@ -1329,6 +1329,8 @@ write_verified:  _web_write (una sesión: login → sección → Leer → rellen
 
 **Mecánica obligatoria** (aprendida a base de fallos, según los comentarios):
 
+                 (v2.14) error de la web en el 1.er intento → WARNING, se comprueba por
+                 MODBUS igual: si ya quedó, OK; si no, reintento
 - Secuencia de navegación: login directo a `/#/login` → clic en "Configuración" →
   clic **por JavaScript** en el botón "Ajustes" dentro de `.inv-sett-top-cont` →
   clic en el texto `6.3.1` / `6.3.2` / "Parámetros Batería con BMS".
@@ -1340,6 +1342,15 @@ write_verified:  _web_write (una sesión: login → sección → Leer → rellen
   `select_option()` + `dispatch_event("change")`.
 - "Escribir" (`button.btn-warning`) se pulsa **por JavaScript** para superar el atributo
   `disabled` que Vue mantiene aunque su estado interno ya esté actualizado.
+- **Escribir debe habilitarse (v2.14).** Vue tiene el botón `disabled` tras Leer y lo
+  habilita en cuanto cambia un campo (comprobado en vivo el 2026-11-20).
+  `_click_write_confirmed` espera hasta 10 s a que lo esté; si no, `AutomationError`
+  «sigue deshabilitado» (la web no registró lo rellenado) y `write_verified` reintenta.
+  Motivo: del 16 al 19-nov hubo cinco timeouts de 15 s esperando la respuesta de
+  `POST /inverter/holding/write/1` (cuatro en la corriente de carga y uno en 6.3.2 a las
+  23:55 del 19-nov, que dejó la descarga bloqueada). La captura de ese último mostraba los
+  valores antiguos y Escribir deshabilitado: el clic por JS no envió nada. Hasta v2.13 un
+  error de la web salía en el primer intento, sin verificar ni reintentar.
 - Flags de Chromium obligatorios sin entorno gráfico: `--no-sandbox`,
   `--disable-setuid-sandbox`, `--disable-dev-shm-usage`, `--disable-gpu`,
   `--no-first-run`, `--no-zygote`, `--single-process`.
@@ -1906,7 +1917,7 @@ necesita InfluxDB) y devuelve código de salida agregado. No hay CI.
 | `test_storage` | 59 | Los cuatro dinámicos, el JOIN `ciclo_carga`↔`stats_diarias`, el perfil de consumo por franja y los puntos que se escriben |
 | `test_notifier` | 83 | El email: parseo de las líneas de decisión y de configuración (incluido el «→ alba N%» del one-liner `[CARGA]`, que alimenta la fila «SOC esperado al alba», v1.104), tarjetas (con sus datos como «Etiqueta: valor», v1.105), tabla ANTES/DESPUÉS, HTML y texto plano |
 | `test_scheduler` | 32 | `_parse_hhmm`, qué jobs registra `_register_jobs` para cada config, el fail-safe del `schedule_at` inválido, la reprogramación en caliente y la re-evaluación solo en días valle (v2.00) |
-| `test_inverter_writes` | 53 | Escrituras en el inversor (v2.12): por sección y variante (6.3.1 cargar / reserva de día valle / desactivar, 6.3.2 bloquear / liberar, 6.3 SOC Min, 1.2 corriente), qué campo se rellena y en qué registro y bits se comprueba, contrastado con los lectores MODBUS; `write_verified` (campo perdido → reintento → error con lo enviado, dry_run, MODBUS caído, bits ajenos de 40101); `_needs_update` con SOC Grid 1 ≠ SOC Grid 2 |
+| `test_inverter_writes` | 59 | Escrituras en el inversor (v2.12): por sección y variante (6.3.1 cargar / reserva de día valle / desactivar, 6.3.2 bloquear / liberar, 6.3 SOC Min, 1.2 corriente), qué campo se rellena y en qué registro y bits se comprueba, contrastado con los lectores MODBUS; `write_verified` (campo perdido → reintento → error con lo enviado, dry_run, MODBUS caído, bits ajenos de 40101; error de la web → verificación MODBUS y reintento, v2.14); `_needs_update` con SOC Grid 1 ≠ SOC Grid 2 |
 | `test_schedule_modbus` | 11 | `inverter.decode_schedule`: valores reales de AG, estados canónicos y no reconocidos, e independencia de los bits ajenos de 40101/40134 |
 | `test_backup_watch` | 22 | Vigilancia del backup: resumen al arrancar, resultado nuevo a INFO/ERROR, un único email por incidencia (los reintentos no repiten), aviso de backup parado y su repetición cada 24 h, recuperación, fallo previo al arranque, fichero corrupto (v1.101) |
 | `test_cycle_params` | 15 | Las re-evaluaciones reutilizan los parámetros calibrados del ciclo de las 23:55 del mismo tramo sin consultar InfluxDB; otro tramo, fichero ausente o corrupto → se recalculan (v2.13) |
