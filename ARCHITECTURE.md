@@ -349,8 +349,8 @@ cambios a las 02:30, ninguno vino del consumo nocturno.
 **Qué NO hace:** no escribe en InfluxDB — ni `ciclo_carga`, ni `stats_diarias`, ni
 `solar_media_hora`. El motivo, según el docstring: un segundo `ciclo_carga` del mismo
 día tendría timestamp en madrugada UTC, y el JOIN con `stats_diarias`
-(`forecast_date = ciclo_UTC.date() + 1`) apuntaría al día equivocado, envenenando el
-risk factor y el bias dinámicos.
+apuntaría al día equivocado, envenenando el risk factor y el bias dinámicos. Desde
+v2.15 el JOIN ignora además cualquier fila fuera de 23:45–07:45 locales (§4).
 
 **Caveats:**
 
@@ -545,14 +545,37 @@ usa el fallback (registrándolo en el log).
 | Consumo nocturno | `get_avg_night_consumption` | `stats_diarias.night_consumption_kwh` | media | `> 0.5` |
 | Consumo diario | `get_avg_daily_consumption` | `stats_diarias.consumption_kwh` | media | `> 0.5` |
 | Risk factor | `get_dynamic_risk_factor` | JOIN `ciclo_carga` × `stats_diarias` | por día `rf = (real − p50)/(p10 − p50)`, clamp `[0,1]`; media | descarta días con `p10 ≥ p50` |
-| Bias solar | `get_dynamic_solar_bias` | mismo JOIN | por día `f = real / p50`; media, clamp `[0.5, 1.5]` | descarta `p50 ≤ 0.5` |
+| Bias solar | `get_dynamic_solar_bias` | mismo JOIN | `f = Σ real / Σ p50` (v2.15; antes media de `real / p50` por día), clamp `[0.5, 1.5]` | descarta `p50 ≤ 0.5` |
 
-**El JOIN** (`_forecast_real_pairs`): para cada punto de `ciclo_carga` (que se escribe
-~22–23 h UTC), `forecast_date = timestamp_UTC.date() + 1 día`, que coincide con el
-timestamp de `stats_diarias` (medianoche UTC del día de datos). Se consultan
-`window_days + 2` días "por margen UTC+1/+2". Un ciclo ejecutado entre 01:00 y 07:59
-UTC quedaría emparejado con el día equivocado — de ahí que `run_recheck` no escriba
-`ciclo_carga`.
+**El JOIN** (`_forecast_real_pairs`, v2.15): solo cuenta el **ciclo nocturno**, una
+fila por día. `_forecast_date` acepta las filas de `ciclo_carga` escritas entre las
+23:45 y las 07:45 **locales** (el ciclo de las 23:55 o uno retrasado de madrugada) y
+les asigna el día de `hora local + 15 min`, que es el del tramo y coincide con el
+timestamp de `stats_diarias` (medianoche UTC del día de datos); si hay varias la misma
+noche, se queda la primera. Las demás (ciclos manuales de día) se ignoran. Se consultan
+`window_days + 2` días. `run_recheck` no escribe `ciclo_carga`.
+
+Hasta v2.14 el cruce era `timestamp_UTC.date() + 1` para **cualquier** fila. El sábado
+2026-11-21 a las 19:50 se lanzó un ciclo manual: siendo día valle, guardó la previsión
+del **resto** del sábado (p50 0,77 kWh), y el cruce la emparejó con el domingo 22
+(23,21 kWh reales): cociente ≈ 30. El factor de calibración pasó de 0,70 a 1,88
+(recortado a 1,5) desde la noche del 23, y la solar efectiva llegó a superar al p90
+(26-nov: 29,3 kWh con p90 24,7). No costó red porque la batería estaba alta, pero la
+fila seguía en la ventana hasta mediados de diciembre. Con la corrección, el factor
+calculado ese 26-nov es 0,761. La referencia de cielo despejado (máximo del p90) no
+se vio afectada: un ciclo manual guarda como mucho la previsión de un día entero.
+
+**Factor como cociente de sumas (v2.15).** Con la media de cocientes diarios, un día
+nublado de 2 kWh pesaba lo mismo que uno de sol de 25. En días nublados `real/p50` va
+de 0,2 a 0,9 (Solcast no acierta con nubes) y en los de sol se mantiene en 0,9–1,0,
+así que una racha nublada bajaba el factor que luego se aplicaba a los días de sol
+(noviembre de 2026: 0,80 → 0,70; el 22-nov, efectiva 14,7 kWh frente a 23,2 reales).
+Backtest 1-oct–25-nov (55 días, previsión de las 23:55 frente a real, con la regla del
+día nublado): error medio de la solar efectiva 2,88 → 2,61 kWh; días en que se pasó
+de la real 7 → 8 (máx. 2,0 → 2,1 kWh); días de sol desde el 14-nov, error 6,1 → 4,1
+kWh. Calibrar solo con días no nublados acertaba algo más (2,46) pero se pasaba en 11
+días: descartado por prudencia (como en v2.07). El `risk_factor` sigue siendo media
+por día: no es un cociente y no tiene el problema de escala.
 
 **Dónde se aplica cada uno:**
 
@@ -1306,6 +1329,8 @@ write_verified:  _web_write (una sesión: login → sección → Leer → rellen
                      sí → INFO «verificada por MODBUS»
                      no → WARNING con los campos que no cuadran y lo enviado; reintento
                           (sesión nueva) → si sigue sin cuadrar, AutomationError
+                 (v2.14) error de la web en el 1.er intento → WARNING, se comprueba por
+                 MODBUS igual: si ya quedó, OK; si no, reintento
 ```
 
 - **Por qué por MODBUS y no por la respuesta de la web:** el botón Escribir solo envía
@@ -1317,6 +1342,15 @@ write_verified:  _web_write (una sesión: login → sección → Leer → rellen
 - Si la web ya tiene todos los valores, no se pulsa Escribir (la espera de la respuesta
   caducaría) y la verificación decide.
 - Con `dry_run`, solo rellena la web: ni Escribir ni MODBUS.
+- **Escribir debe habilitarse (v2.14).** Vue tiene el botón `disabled` tras Leer y lo
+  habilita en cuanto cambia un campo (comprobado en vivo el 2026-11-20).
+  `_click_write_confirmed` espera hasta 10 s a que lo esté; si no, `AutomationError`
+  «sigue deshabilitado» (la web no registró lo rellenado) y `write_verified` reintenta.
+  Motivo: del 16 al 19-nov hubo cinco timeouts de 15 s esperando la respuesta de
+  `POST /inverter/holding/write/1` (cuatro en la corriente de carga y uno en 6.3.2 a las
+  23:55 del 19-nov, que dejó la descarga bloqueada). La captura de ese último mostraba los
+  valores antiguos y Escribir deshabilitado: el clic por JS no envió nada. Hasta v2.13 un
+  error de la web salía en el primer intento, sin verificar ni reintentar.
 - Un fallo de la lectura MODBUS de verificación también es `AutomationError`.
 - `write_verified` no está serializada por `_WEB_LOCK` (solo `_web_write`): así la lectura
   MODBUS no retiene la web. Las `set_*` tampoco: el lock no es reentrante.
@@ -1329,8 +1363,6 @@ write_verified:  _web_write (una sesión: login → sección → Leer → rellen
 
 **Mecánica obligatoria** (aprendida a base de fallos, según los comentarios):
 
-                 (v2.14) error de la web en el 1.er intento → WARNING, se comprueba por
-                 MODBUS igual: si ya quedó, OK; si no, reintento
 - Secuencia de navegación: login directo a `/#/login` → clic en "Configuración" →
   clic **por JavaScript** en el botón "Ajustes" dentro de `.inv-sett-top-cont` →
   clic en el texto `6.3.1` / `6.3.2` / "Parámetros Batería con BMS".
@@ -1342,15 +1374,6 @@ write_verified:  _web_write (una sesión: login → sección → Leer → rellen
   `select_option()` + `dispatch_event("change")`.
 - "Escribir" (`button.btn-warning`) se pulsa **por JavaScript** para superar el atributo
   `disabled` que Vue mantiene aunque su estado interno ya esté actualizado.
-- **Escribir debe habilitarse (v2.14).** Vue tiene el botón `disabled` tras Leer y lo
-  habilita en cuanto cambia un campo (comprobado en vivo el 2026-11-20).
-  `_click_write_confirmed` espera hasta 10 s a que lo esté; si no, `AutomationError`
-  «sigue deshabilitado» (la web no registró lo rellenado) y `write_verified` reintenta.
-  Motivo: del 16 al 19-nov hubo cinco timeouts de 15 s esperando la respuesta de
-  `POST /inverter/holding/write/1` (cuatro en la corriente de carga y uno en 6.3.2 a las
-  23:55 del 19-nov, que dejó la descarga bloqueada). La captura de ese último mostraba los
-  valores antiguos y Escribir deshabilitado: el clic por JS no envió nada. Hasta v2.13 un
-  error de la web salía en el primer intento, sin verificar ni reintentar.
 - Flags de Chromium obligatorios sin entorno gráfico: `--no-sandbox`,
   `--disable-setuid-sandbox`, `--disable-dev-shm-usage`, `--disable-gpu`,
   `--no-first-run`, `--no-zygote`, `--single-process`.
@@ -1430,8 +1453,8 @@ guardan la hora **local española** con designación UTC (`.replace(tzinfo=utc)`
 que `t.hour` sea directamente la hora local al consultar.
 
 La excepción es `ciclo_carga`, que usa `datetime.now(timezone.utc)` **real**. De ahí que
-el JOIN entre ambos sea `forecast_date = ciclo_UTC.date() + 1 día` y que solo funcione
-para ejecuciones alrededor de las 23:55 (o hasta ~01:00 UTC).
+el JOIN entre ambos convierta el timestamp de `ciclo_carga` a hora local y solo acepte
+el ciclo nocturno, 23:45–07:45 locales (v2.15, §4).
 
 ### 8.3 El datalogger es una ventana rodante de ~59 días
 
@@ -1914,7 +1937,7 @@ necesita InfluxDB) y devuelve código de salida agregado. No hay CI.
 | `test_logger_reader` | 65 | `house_power_w`, `_calculate_stats`, caché de consumo, datalogger SDO, agrupación por hora de registro con huecos y minutos repetidos (v1.102) |
 | `test_charge_current_scenarios` | 22 | Informe narrado: excedente franja a franja, puerta de temperatura, fallback lineal, valle y BALANCE |
 | `test_config_web` | 15 | Modelo ↔ `_EDITABLE_FIELDS` ↔ `CONFIG_SCHEMA`, casteos |
-| `test_storage` | 59 | Los cuatro dinámicos, el JOIN `ciclo_carga`↔`stats_diarias`, el perfil de consumo por franja y los puntos que se escriben |
+| `test_storage` | 77 | Los cuatro dinámicos, el JOIN `ciclo_carga`↔`stats_diarias` (solo el ciclo nocturno, v2.15), el perfil de consumo por franja y los puntos que se escriben |
 | `test_notifier` | 83 | El email: parseo de las líneas de decisión y de configuración (incluido el «→ alba N%» del one-liner `[CARGA]`, que alimenta la fila «SOC esperado al alba», v1.104), tarjetas (con sus datos como «Etiqueta: valor», v1.105), tabla ANTES/DESPUÉS, HTML y texto plano |
 | `test_scheduler` | 32 | `_parse_hhmm`, qué jobs registra `_register_jobs` para cada config, el fail-safe del `schedule_at` inválido, la reprogramación en caliente y la re-evaluación solo en días valle (v2.00) |
 | `test_inverter_writes` | 59 | Escrituras en el inversor (v2.12): por sección y variante (6.3.1 cargar / reserva de día valle / desactivar, 6.3.2 bloquear / liberar, 6.3 SOC Min, 1.2 corriente), qué campo se rellena y en qué registro y bits se comprueba, contrastado con los lectores MODBUS; `write_verified` (campo perdido → reintento → error con lo enviado, dry_run, MODBUS caído, bits ajenos de 40101; error de la web → verificación MODBUS y reintento, v2.14); `_needs_update` con SOC Grid 1 ≠ SOC Grid 2 |

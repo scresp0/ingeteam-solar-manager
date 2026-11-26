@@ -138,7 +138,7 @@ Usar siempre el helper `logger_reader.house_power_w(record)`, que aplica la fór
 - Timestamps: hora local española almacenada con designación UTC (decisión consciente por simplicidad)
 - `ciclo_carga`: sin tags; timestamp = hora de ejecución UTC (~22-23h UTC)
 - `stats_diarias`: tag `device_id`; timestamp = medianoche UTC del día de datos
-- JOIN ciclo↔stats: `forecast_date = ciclo_UTC.date() + timedelta(days=1)` — no requiere columna extra
+- JOIN ciclo↔stats: solo el ciclo nocturno (23:45–07:45 locales), día = `hora local + 15 min` (v2.15, ver «Risk factor dinámico») — no requiere columna extra
 - **`solar_media_hora` guarda el perfil real del día en franjas de 30 min** (48 puntos, `write_half_hour_stats`): `real_kwh` (producción), y desde **v1.73** `house_kwh` (consumo de la vivienda), `grid_import_kwh` y `grid_export_kwh`, y desde **v1.92** `battery_charge_kwh`, `battery_discharge_kwh` y `battery_temp_c`. La batería por franja existe para medir las pérdidas de cada camino por separado —red→batería en las franjas de carga de valle (`battery_charge / (grid_import − house)`), batería→casa de noche (`house / battery_discharge`)—, que el total diario de `stats_diarias` mezcla; la temperatura, para ver si en invierno la eficiencia cae con la batería fría. `battery_temp_c` se omite (no se escribe 0) en las franjas sin dato, es decir, en todos los días anteriores al datalogger SDO (2026-10-03). Comparten measurement con el forecast (`forecast_p50/p10/p90_kwh`) a propósito: mismo timestamp de franja, así que el cruce más útil —el excedente disponible para la batería, `real_kwh − house_kwh`— sale de una sola consulta sin JOIN en Python. El precio asumido es que el nombre `solar_media_hora` se queda corto. Añadir campos no rompe `_solar_history`: pivota y lee por nombre con `.get()`.
 - **⚠️ El datalogger es una ventana RODANTE de ~59 días** (verificado por búsqueda binaria el 2026-08-17). Lo que no se copie a InfluxDB antes de que un día salga de esa ventana **se pierde para siempre** — por eso conviene capturar campos nuevos cuanto antes y por eso `MAX_BACKFILL_DAYS = 59` (coste medido del backfill completo: ~17 s y 54 MB por LAN, 2832 puntos).
 - **Backfill automático de producción histórica** (`main.backfill_solar_history`): rellena los días incompletos en `solar_media_hora` desde el datalogger. Se ejecuta al arrancar (hilo daemon) y con job APScheduler a las 00:30. No toca `ciclo_carga` ni el día en curso.
@@ -236,14 +236,11 @@ Tres parámetros se calculan automáticamente a partir del histórico almacenado
 
 ### Risk factor dinámico (`storage.get_dynamic_risk_factor`)
 - Fórmula por día: `rf_óptimo = (solar_real - p50) / (p10 - p50)`, clamp [0,1]
-- JOIN en Python: para cada `ciclo_carga` (∼22-23h UTC), `forecast_date = UTC.date() + 1 día`
-  coincide con el timestamp de `stats_diarias` (medianoche UTC del día de datos).
-  Funciona correctamente para ejecuciones normales (23:55) y reinicios hasta ~01:00 UTC.
-  Ejecuciones entre 01:00-07:59 UTC son descartadas silenciosamente (lookup devuelve None).
+- JOIN en Python (`_forecast_real_pairs`, v2.15): **solo el ciclo nocturno**, una fila por día — filas escritas entre las 23:45 y las 07:45 locales, día = `hora local + 15 min`, la primera de la noche. Los ciclos manuales de día se ignoran: el 2026-11-21 a las 19:50 uno guardó la previsión del resto del sábado (p50 0,77), el cruce antiguo (`UTC.date() + 1` para cualquier fila) la emparejó con el domingo (23,2 kWh) y el factor de calibración saltó a 1,88 (recortado a 1,5) del 23 al 26-nov.
 - Mismos parámetros de ventana/mínimo que el consumo nocturno (`risk_factor_*_days`)
 
 ### Factor de calibración del forecast (`storage.get_dynamic_solar_bias`)
-- Fórmula por día: `factor = solar_real / forecast_p50`. Media sobre la ventana.
+- Fórmula: `factor = Σ solar_real / Σ forecast_p50` sobre la ventana (v2.15; antes media de los cocientes diarios, en la que una racha nublada bajaba el factor de los días de sol y un cociente absurdo lo disparaba). Backtest y motivo en ARCHITECTURE §4.
 - Compensa el sesgo sistemático del forecast Solcast para una instalación concreta
   (orientación, sombras, suciedad, AC vs DC, paneles infraestimados en Solcast).
 - Se aplica como multiplicador a `solar_effective` dentro de `_solar_effective(forecast, rf, bias)`.

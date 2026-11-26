@@ -165,7 +165,7 @@ def _pairs_query(ciclo, stats):
 
 
 def test_join_forecast_real():
-    print("\n=== _forecast_real_pairs: JOIN forecast_date = ciclo_UTC + 1 día ===")
+    print("\n=== _forecast_real_pairs: solo el ciclo nocturno, uno por día (v2.15) ===")
 
     # Ciclo de las 23:55 locales = 21:55 UTC en verano → el forecast es para el
     # día siguiente, cuyo stats_diarias lleva timestamp de medianoche UTC.
@@ -175,19 +175,43 @@ def test_join_forecast_real():
         check("ciclo de la noche cruza con el día siguiente",
               storage._forecast_real_pairs(CFG, 30), [(10.0, 20.0, 18.0)])
 
-    # Reinicio a las 00:30 UTC: sigue cuadrando (día siguiente = ese mismo día).
-    ciclo = [(utc(2026, 8, 21, 0, 30), 10.0, 20.0)]
-    stats = [(utc(2026, 8, 22), 15.0)]
+    # Invierno: 23:55 locales = 22:55 UTC.
+    ciclo = [(utc(2026, 11, 22, 22, 55), 18.27, 24.51)]
+    stats = [(utc(2026, 11, 23), 19.67)]
     with con_query(_pairs_query(ciclo, stats)):
-        check("ejecución de madrugada cruza con el día siguiente",
-              storage._forecast_real_pairs(CFG, 30), [(10.0, 20.0, 15.0)])
+        check("23:55 de invierno cruza con el día siguiente",
+              storage._forecast_real_pairs(CFG, 30), [(18.27, 24.51, 19.67)])
 
-    # Ejecución manual a mediodía UTC: apunta a un día que aún no tiene stats.
-    # Se descarta en silencio, que es el comportamiento documentado (I-6).
-    ciclo = [(utc(2026, 8, 21, 12, 0), 10.0, 20.0)]
-    stats = [(utc(2026, 8, 21), 18.0)]
+    # Ciclo retrasado de madrugada (00:15 locales del 20, 23:15 UTC del 19): el
+    # tramo es el del propio día 20 en hora local.
+    ciclo = [(utc(2026, 11, 19, 23, 15), 3.54, 8.97)]
+    stats = [(utc(2026, 11, 20), 8.06)]
     with con_query(_pairs_query(ciclo, stats)):
-        check("ciclo de mediodía sin stats del día siguiente → descartado",
+        check("ciclo de madrugada cruza con el día local",
+              storage._forecast_real_pairs(CFG, 30), [(3.54, 8.97, 8.06)])
+
+    # El caso real: ciclo manual el sábado 21/11 a las 19:50 locales. Guardó la
+    # previsión del resto del sábado (p50 0,77) y antes se cruzaba con el 22.
+    ciclo = [(utc(2026, 11, 21, 18, 50), 0.37, 0.77),
+             (utc(2026, 11, 21, 22, 55), 17.16, 22.8)]
+    stats = [(utc(2026, 11, 22), 23.21)]
+    with con_query(_pairs_query(ciclo, stats)):
+        check("ciclo manual de día → descartado, cuenta el de las 23:55",
+              storage._forecast_real_pairs(CFG, 30), [(17.16, 22.8, 23.21)])
+
+    # Dos ciclos la misma noche (manual a las 23:50 y el programado): un solo par.
+    ciclo = [(utc(2026, 11, 25, 22, 50), 15.0, 23.0),
+             (utc(2026, 11, 25, 22, 55), 15.13, 23.76)]
+    stats = [(utc(2026, 11, 26), 20.0)]
+    with con_query(_pairs_query(ciclo, stats)):
+        check("dos ciclos la misma noche → uno solo, el primero",
+              storage._forecast_real_pairs(CFG, 30), [(15.0, 23.0, 20.0)])
+
+    # Ejecución manual a mediodía: no es el ciclo nocturno.
+    ciclo = [(utc(2026, 8, 21, 12, 0), 10.0, 20.0)]
+    stats = [(utc(2026, 8, 21), 18.0), (utc(2026, 8, 22), 18.0)]
+    with con_query(_pairs_query(ciclo, stats)):
+        check("ciclo de mediodía → descartado",
               storage._forecast_real_pairs(CFG, 30), [])
 
     # Día sin producción real almacenada: no hay par que formar.
@@ -250,7 +274,7 @@ def test_risk_factor():
 
 
 def test_solar_bias():
-    print("\n=== get_dynamic_solar_bias: factor = real / p50, clamp [0.5, 1.5] ===")
+    print("\n=== get_dynamic_solar_bias: factor = Σreal / Σp50, clamp [0.5, 1.5] ===")
 
     def dias(n, p50, real, base=date(2026, 8, 1)):
         ciclo, stats = [], []
@@ -277,6 +301,23 @@ def test_solar_bias():
     with con_query(dias(10, 20.0, 18.0)):
         check("10 días con mínimo 14 → None",
               storage.get_dynamic_solar_bias(CFG, 30, 14), None)
+
+    # Cociente de sumas, no media de cocientes (v2.15): 10 días de sol (p50 25,
+    # real 23,75 → 0,95) y 10 nublados (p50 2, real 0,8 → 0,40). La media de
+    # cocientes daría 0,675; la de sumas pesa por energía: 245,5 / 270 = 0,909.
+    def mezcla():
+        ciclo, stats = [], []
+        for i in range(20):
+            d = date(2026, 11, 1) + timedelta(days=i)
+            p50, real = (25.0, 23.75) if i % 2 else (2.0, 0.8)
+            ciclo.append((datetime(d.year, d.month, d.day, 22, 55, tzinfo=timezone.utc),
+                          p50 / 2, p50))
+            nxt = d + timedelta(days=1)
+            stats.append((datetime(nxt.year, nxt.month, nxt.day, tzinfo=timezone.utc), real))
+        return _pairs_query(ciclo, stats)
+    with con_query(mezcla()):
+        check("días nublados pesan por su energía → 0.909",
+              storage.get_dynamic_solar_bias(CFG, 30, 14), 0.909)
 
 
 # ── Perfil de consumo por franja ───────────────────────────────────────────

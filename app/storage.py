@@ -526,16 +526,38 @@ from(bucket: "{cfg.bucket}")
         return None
 
 
-def _forecast_real_pairs(cfg: InfluxDBConfig, fetch_days: int) -> list[tuple[float, float, float]]:
+def _forecast_date(ts_utc: datetime, tz) -> date | None:
+    """Día cuya producción prevé la fila de `ciclo_carga` escrita en `ts_utc`, o
+    None si no es el ciclo nocturno (v2.15).
+
+    Solo cuentan las ejecuciones entre las 23:45 y las 07:45 locales: el ciclo de
+    las 23:55 o uno retrasado de madrugada. En ellas el tramo es el del día de
+    (hora local + 15 min) y `forecast_p50_kwh` es la previsión de ese día entero.
+    Un ciclo manual de día guarda otra cosa: en un día valle, la previsión del
+    RESTO de ese día. El 2026-11-21 a las 19:50 guardó p50 0,77 kWh; el JOIN por
+    fecha UTC + 1 lo emparejó con el 22 (23,21 kWh reales), ratio ≈ 30, y el factor
+    de calibración saltó de 0,70 a 1,88 (recortado a 1,5) durante 20 días.
+    """
+    local = ts_utc.astimezone(tz)
+    if not (local.hour == 23 and local.minute >= 45 or local.hour < 7
+            or local.hour == 7 and local.minute < 45):
+        return None
+    return (local + timedelta(minutes=15)).date()
+
+
+def _forecast_real_pairs(cfg: InfluxDBConfig, fetch_days: int,
+                         tz_name: str = "Europe/Madrid") -> list[tuple[float, float, float]]:
     """
     Cruza el forecast histórico (ciclo_carga) con la producción solar real
-    (stats_diarias) usando el JOIN forecast_date = ciclo_UTC.date() + 1 día.
+    (stats_diarias). Solo cuenta el ciclo nocturno, una fila por día (la primera
+    de la noche): ver `_forecast_date`.
 
     Devuelve una lista de tuplas (p10, p50, solar_real) por cada día con ambos
     datos. Propaga ImportError/excepciones de InfluxDB para que el caller las
     maneje (devolviendo fallback).
     """
-    from datetime import timedelta
+    from zoneinfo import ZoneInfo
+    tz = ZoneInfo(tz_name)
 
     q_ciclo = f"""
 from(bucket: "{cfg.bucket}")
@@ -565,19 +587,27 @@ from(bucket: "{cfg.bucket}")
         for rec in table.records:
             solar_by_date[rec.get_time().date()] = rec.get_value()
 
-    pairs: list[tuple[float, float, float]] = []
+    by_date: dict = {}   # forecast_date -> (hora, p10, p50): la primera de la noche
     for table in ciclo_tables:
         for rec in table.records:
             p10 = rec.values.get("forecast_p10_kwh")
             p50 = rec.values.get("forecast_p50_kwh")
             if p10 is None or p50 is None:
                 continue
-            # ciclo corre ~22-23h UTC → forecast es para el día siguiente UTC
-            forecast_date = rec.get_time().date() + timedelta(days=1)
-            solar_real = solar_by_date.get(forecast_date)
-            if solar_real is None:
+            ts = rec.get_time()
+            forecast_date = _forecast_date(ts, tz)
+            if forecast_date is None:
                 continue
-            pairs.append((p10, p50, solar_real))
+            if forecast_date not in by_date or ts < by_date[forecast_date][0]:
+                by_date[forecast_date] = (ts, p10, p50)
+
+    pairs: list[tuple[float, float, float]] = []
+    for forecast_date in sorted(by_date):
+        solar_real = solar_by_date.get(forecast_date)
+        if solar_real is None:
+            continue
+        _ts, p10, p50 = by_date[forecast_date]
+        pairs.append((p10, p50, solar_real))
     return pairs
 
 
@@ -670,9 +700,13 @@ def get_dynamic_solar_bias(
     """
     Calcula el factor de calibración medio del forecast Solcast vs producción real.
 
-    Fórmula por día: factor = solar_real / forecast_p50
-    Devuelve la media de los últimos window_days, clamped a [0.5, 1.5] como defensa
-    ante muestras pequeñas o anómalas.
+    Fórmula: factor = Σ solar_real / Σ forecast_p50 sobre los últimos window_days
+    (v2.15; antes, la media de los cocientes diarios), clamped a [0.5, 1.5] como
+    defensa ante muestras pequeñas o anómalas. Con la media de cocientes un día
+    nublado de 2 kWh pesaba lo mismo que uno de sol de 25: una racha de nubes
+    bajaba el factor de los días de sol (noviembre de 2026: 0,80 → 0,70) y un
+    cociente absurdo lo disparaba. Backtest 1-oct–25-nov: error medio de la solar
+    efectiva 2,88 → 2,61 kWh, mismas sobreestimaciones (ARCHITECTURE §4).
 
     Devuelve None si:
     - InfluxDB no está habilitado
@@ -685,20 +719,16 @@ def get_dynamic_solar_bias(
     try:
         pairs = _forecast_real_pairs(cfg, window_days + 2)  # +2: margen UTC+1/+2
 
-        factors = []
-        for _p10, p50, solar_real in pairs:
-            if p50 <= 0.5:
-                continue
-            factors.append(solar_real / p50)
+        valid = [(p50, solar_real) for _p10, p50, solar_real in pairs if p50 > 0.5]
 
-        if len(factors) < min_days:
+        if len(valid) < min_days:
             logger.debug(
-                f"Factor de calibración solar dinámico: solo {len(factors)} días válidos "
+                f"Factor de calibración solar dinámico: solo {len(valid)} días válidos "
                 f"(mínimo {min_days}) — usando fallback"
             )
             return None
 
-        avg = sum(factors) / len(factors)
+        avg = sum(r for _p, r in valid) / sum(p for p, _r in valid)
         clamped = max(0.5, min(1.5, avg))
         if clamped != avg:
             logger.warning(
@@ -706,7 +736,7 @@ def get_dynamic_solar_bias(
                 f"clamped a {clamped:.3f}"
             )
         logger.debug(
-            f"Factor de calibración solar dinámico: {len(factors)} días, "
+            f"Factor de calibración solar dinámico: {len(valid)} días, "
             f"media={avg:.3f}, aplicado={clamped:.3f}"
         )
         return round(clamped, 3)
