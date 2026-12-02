@@ -556,6 +556,12 @@ def _forecast_real_pairs(cfg: InfluxDBConfig, fetch_days: int,
     datos. Propaga ImportError/excepciones de InfluxDB para que el caller las
     maneje (devolviendo fallback).
     """
+    return [(p10, p50, real) for _d, p10, p50, real in _forecast_real_days(cfg, fetch_days, tz_name)]
+
+
+def _forecast_real_days(cfg: InfluxDBConfig, fetch_days: int,
+                        tz_name: str = "Europe/Madrid") -> list[tuple[date, float, float, float]]:
+    """Como `_forecast_real_pairs`, con el día delante: (día, p10, p50, solar_real)."""
     from zoneinfo import ZoneInfo
     tz = ZoneInfo(tz_name)
 
@@ -601,14 +607,40 @@ from(bucket: "{cfg.bucket}")
             if forecast_date not in by_date or ts < by_date[forecast_date][0]:
                 by_date[forecast_date] = (ts, p10, p50)
 
-    pairs: list[tuple[float, float, float]] = []
+    pairs: list[tuple[date, float, float, float]] = []
     for forecast_date in sorted(by_date):
         solar_real = solar_by_date.get(forecast_date)
         if solar_real is None:
             continue
         _ts, p10, p50 = by_date[forecast_date]
-        pairs.append((p10, p50, solar_real))
+        pairs.append((forecast_date, p10, p50, solar_real))
     return pairs
+
+
+def _clear_sky_by_day(cfg: InfluxDBConfig, days: list, window_days: int,
+                      tz_name: str = "Europe/Madrid") -> dict:
+    """Referencia de cielo despejado que tenía cada día de `days`: el p90 más alto
+    de `ciclo_carga` en los `window_days` días anteriores (la misma regla que
+    `get_clear_sky_reference` aplicaba esa noche). Día sin p90 previo → ausente."""
+    if not days:
+        return {}
+    from zoneinfo import ZoneInfo
+    tz = ZoneInfo(tz_name)
+    fetch = (date.today() - min(days)).days + window_days + 2
+    q = f"""
+from(bucket: "{cfg.bucket}")
+  |> range(start: -{fetch}d)
+  |> filter(fn: (r) => r._measurement == "ciclo_carga" and r._field == "forecast_p90_kwh")
+"""
+    p90s = [(rec.get_time().astimezone(tz).date(), rec.get_value())
+            for table in _query(cfg, q, cache=True) for rec in table.records
+            if rec.get_value() is not None]
+    out = {}
+    for d in days:
+        v = [p for x, p in p90s if d - timedelta(days=window_days) <= x < d]
+        if v and max(v) > 0:
+            out[d] = max(v)
+    return out
 
 
 def get_dynamic_risk_factor(
@@ -696,6 +728,8 @@ def get_dynamic_solar_bias(
     cfg: InfluxDBConfig,
     window_days: int = 30,
     min_days: int = 14,
+    clarity_threshold: float = 0.0,
+    clear_sky_window_days: int = 20,
 ) -> float | None:
     """
     Calcula el factor de calibración medio del forecast Solcast vs producción real.
@@ -708,6 +742,13 @@ def get_dynamic_solar_bias(
     cociente absurdo lo disparaba. Backtest 1-oct–25-nov: error medio de la solar
     efectiva 2,88 → 2,61 kWh, mismas sobreestimaciones (ARCHITECTURE §4).
 
+    Solo días claros (v2.16): con `clarity_threshold` > 0 cuentan solo los días
+    cuya claridad prevista (p50 / referencia de cielo despejado de esa noche,
+    `_clear_sky_by_day`) llega al umbral, y `min_days` cuenta solo esos. La
+    decisión aplica el factor solo a los días claros (los nublados usan p10 sin
+    corregir), y en ellos la producción real es ≈ 0,88·p50 muy estable; mezclar
+    los nublados lo hundía en cada racha de nubes (0,91 → 0,74 en noviembre).
+
     Devuelve None si:
     - InfluxDB no está habilitado
     - Hay menos de min_days pares válidos en la ventana
@@ -717,9 +758,12 @@ def get_dynamic_solar_bias(
         return None
 
     try:
-        pairs = _forecast_real_pairs(cfg, window_days + 2)  # +2: margen UTC+1/+2
+        days = _forecast_real_days(cfg, window_days + 2)  # +2: margen UTC+1/+2
+        if clarity_threshold > 0:
+            ref = _clear_sky_by_day(cfg, [d for d, *_ in days], clear_sky_window_days)
+            days = [x for x in days if x[0] in ref and x[2] / ref[x[0]] >= clarity_threshold]
 
-        valid = [(p50, solar_real) for _p10, p50, solar_real in pairs if p50 > 0.5]
+        valid = [(p50, solar_real) for _d, _p10, p50, solar_real in days if p50 > 0.5]
 
         if len(valid) < min_days:
             logger.debug(

@@ -108,7 +108,10 @@ tariff:
 # Lógica de carga de baterías
 # -----------------------------------------------------------------------------
 charging:
-  risk_factor: 0.7
+  # Peso del p10 en los días claros (0 = p50 × calibración solar, 1 = p10). Valor fijo
+  # desde v2.16: la calibración ya corrige el sesgo de Solcast y sumarle pesimismo
+  # contaba el mismo error dos veces. Los días nublados usan p10 sin corregir.
+  risk_factor: 0.0
   min_soc_pct: 15
   max_soc_pct: 95
   safety_margin_kwh: 1.0
@@ -120,18 +123,21 @@ charging:
   night_consumption_kwh: 3.5
   night_consumption_window_days: 30        # periodo de la media (días)
   night_consumption_min_days_in_window: 14 # días con dato mínimos dentro de la ventana
-  # Risk factor dinámico: calibrado desde histórico Solcast vs producción real.
-  # Mientras no haya suficientes días, se usa el risk_factor fijo definido arriba.
+  # Risk factor dinámico: solo lo usa el diagnóstico diag_need_margin; la decisión
+  # usa el risk_factor fijo de arriba (v2.16).
   risk_factor_window_days: 30              # periodo del cálculo (días)
   risk_factor_min_days_in_window: 14       # pares (previsión+real) mínimos en la ventana
-  # Factor de calibración del forecast Solcast (solar_real / forecast_p50 medio).
-  # Compensa el sesgo sistemático del forecast para tu instalación concreta
-  # (orientación, sombras, suciedad, AC vs DC, etc.). 1.0 = sin corrección.
-  # Se calcula dinámicamente desde InfluxDB; el valor de aquí es fallback.
+  # Factor de calibración del forecast Solcast (Σ solar_real / Σ forecast_p50 de los
+  # DÍAS CLAROS de la ventana, v2.16 — ver cloudy_clarity_threshold). Compensa el sesgo
+  # sistemático del forecast para tu instalación concreta (orientación, sombras,
+  # suciedad, AC vs DC, etc.). Se aplica solo a los días claros. 1.0 = sin corrección.
+  # Se calcula dinámicamente desde InfluxDB; el valor de aquí es fallback (medido en
+  # esta instalación, oct–nov 2026: 0.88). min_days_in_window cuenta días claros: en
+  # una racha nublada caben pocos, así que la ventana conviene larga.
   # Clamp aplicado a [0.5, 1.5] como defensa ante muestras pequeñas o anómalas.
-  solar_bias_factor: 1.0
+  solar_bias_factor: 0.88
   solar_bias_window_days: 30
-  solar_bias_min_days_in_window: 14
+  solar_bias_min_days_in_window: 10
   # Consumo diario dinámico: media de stats_diarias.consumption_kwh (24 h).
   # Calibra installation.average_daily_consumption_kwh, que pasa a ser solo el
   # fallback mientras no haya suficientes días. La ventana deslizante hace que el
@@ -143,7 +149,8 @@ charging:
   horizon_days: 4                     # días que mira la decisión, el del tramo valle incluido
   risk_factor_step_per_day: 0.15      # pesimismo extra por día de distancia (tope rf = 1 → p10)
   battery_roundtrip_efficiency: 0.9   # red → batería → casa: lo que haya que reponer de red cuesta ÷ esto
-  # v2.07 — día nublado: si p50 del día / cielo despejado < umbral, se usa p10 para ese día.
+  # v2.07 — día nublado: si p50 del día / cielo despejado < umbral, se usa p10 sin
+  # corregir para ese día (v2.16). También separa los días claros de la calibración solar.
   # Cielo despejado = p90 diario más alto de los últimos clear_sky_window_days días. 0 = desactivado.
   cloudy_clarity_threshold: 0.5
   clear_sky_window_days: 20

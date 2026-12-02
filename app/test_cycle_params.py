@@ -98,7 +98,6 @@ class _Calibracion:
         m.get_avg_night_consumption = f("night")
         m.get_avg_daily_consumption = f("daily")
         m.get_avg_post_valley_consumption = f("post")
-        m.get_dynamic_risk_factor = f("rf")
         m.get_dynamic_solar_bias = f("bias")
         m.get_clear_sky_reference = f("clear")
 
@@ -115,8 +114,8 @@ def _sin_hardware():
     m.read_inverter_state = inversor
 
 
-ANOCHE = dict(night=4.1, daily=10.8, post=8.7, rf=0.40, bias=0.78, clear=27.4)
-HOY = dict(night=4.8, daily=11.4, post=9.2, rf=0.41, bias=0.75, clear=27.4)
+ANOCHE = dict(night=4.1, daily=10.8, post=8.7, bias=0.78, clear=27.4)
+HOY = dict(night=4.8, daily=11.4, post=9.2, bias=0.75, clear=27.4)
 
 
 def test_ciclo_y_recheck():

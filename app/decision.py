@@ -23,8 +23,10 @@ ejecuta (noche 00:00–08:00 de un laborable, o el día entero si es valle).
          ahora y ahorrarse las pérdidas y el ciclo.
      La previsión se hace más pesimista con la distancia:
      rf del día k = risk_factor + k · risk_factor_step_per_day (tope 1 = p10).
-     Día nublado (p50 del día / clear_sky_kwh < cloudy_clarity_threshold,
-     v2.07): rf = 1, es decir p10 · solar_bias_factor.
+     Día claro: (p10·rf + p50·(1−rf)) · solar_bias_factor, con el factor medido
+     solo en días claros. Día nublado (p50 del día / clear_sky_kwh <
+     cloudy_clarity_threshold, v2.07): p10 sin corregir (v2.16; hasta v2.15,
+     p10 · solar_bias_factor).
 
 is_valley_day(d, weekend_days, holidays) → bool
 operating_day(now, weekend_days, holidays) → date   (día del tramo a decidir)
@@ -248,6 +250,15 @@ def day_rf(risk_factor: float, step_per_day: float, k: int,
     return min(1.0, risk_factor + step_per_day * k)
 
 
+def day_bias(bias: float, clarity: Optional[float], cloudy_threshold: float) -> float:
+    """Factor de calibración del día. En un día nublado la realidad cae cerca de
+    p10 tal cual (Σreal/Σp10 = 1,17 en oct–nov de 2026): recortarlo con el factor
+    de los días de sol lo dejaba en la mitad (v2.16). Pública por el dashboard."""
+    if clarity is not None and clarity < cloudy_threshold:
+        return 1.0
+    return bias
+
+
 def effective_kwh(p10: float, p50: float, rf: float, bias: float) -> float:
     """Solar efectiva de una franja: mezcla p10/p50 según rf, calibrada con bias."""
     return (p10 * rf + p50 * (1.0 - rf)) * bias
@@ -256,6 +267,10 @@ def effective_kwh(p10: float, p50: float, rf: float, bias: float) -> float:
 def _rf(inp: DecisionInput, k: int) -> float:
     return day_rf(inp.risk_factor, inp.risk_factor_step_per_day, k,
                   _clarity(inp, k), inp.cloudy_clarity_threshold)
+
+
+def _bias(inp: DecisionInput, k: int) -> float:
+    return day_bias(inp.solar_bias_factor, _clarity(inp, k), inp.cloudy_clarity_threshold)
 
 
 def _cons_rate(inp: DecisionInput, end_h: float) -> float:
@@ -271,11 +286,11 @@ def _timeline(inp: DecisionInput, day0: date, start_h: float, horizon: int) -> l
     out = []
     for k in range(horizon):
         valley_day = is_valley_day(day0 + timedelta(days=k), inp.weekend_days, inp.holidays)
-        rf = _rf(inp, k)
+        rf, bias = _rf(inp, k), _bias(inp, k)
         pv = {}
         if k < len(inp.solar_days):
             for end_h, p10, p50, _p90 in inp.solar_days[k].slots:
-                pv[end_h] = effective_kwh(p10, p50, rf, inp.solar_bias_factor)
+                pv[end_h] = effective_kwh(p10, p50, rf, bias)
         h = SLOT_H
         while h <= 24.0 + 1e-9:
             if k > 0 or h > start_h + 1e-9:
@@ -403,8 +418,8 @@ def _day_solar(inp: DecisionInput, k: int) -> float:
     """Solar efectiva del día k completo (también las franjas ya pasadas)."""
     if k >= len(inp.solar_days):
         return 0.0
-    rf = _rf(inp, k)
-    return sum(effective_kwh(p10, p50, rf, inp.solar_bias_factor)
+    rf, bias = _rf(inp, k), _bias(inp, k)
+    return sum(effective_kwh(p10, p50, rf, bias)
                for _, p10, p50, _ in inp.solar_days[k].slots)
 
 

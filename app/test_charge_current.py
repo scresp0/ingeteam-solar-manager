@@ -279,7 +279,8 @@ def main():
 
     solcast_cfg = NS(
         solcast=NS(), system=NS(timezone="Europe/Madrid"), influxdb=NS(),
-        charging=NS(solar_bias_window_days=30, solar_bias_min_days_in_window=14),
+        charging=NS(solar_bias_window_days=30, solar_bias_min_days_in_window=14,
+                    cloudy_clarity_threshold=0.5, clear_sky_window_days=20),
         charge_current=NS(house_profile_window_days=30, house_profile_min_days_in_window=14),
     )
     now = datetime(2026, 8, 19, 20, 0, tzinfo=ZoneInfo("Europe/Madrid"))

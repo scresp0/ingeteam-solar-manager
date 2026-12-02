@@ -1401,7 +1401,7 @@ async function loadParams() {
       badge(d.risk_dynamic, d.risk_valid_days, d.risk_min_days,
         d.risk_dynamic
           ? `Media de ${d.risk_valid_days} días (ventana ${d.risk_window_days}d) calibrada desde InfluxDB`
-          : `Config: ${d.risk_config} · ${d.risk_valid_days}/${d.risk_min_days} días válidos acumulados`);
+          : `Config: ${d.risk_config} — desde v2.16 la decisión usa este valor (el dinámico contaba dos veces el error de Solcast)`);
 
     if (biasEl && d.solar_bias_factor !== undefined) {
       const pct = ((d.solar_bias_factor - 1) * 100).toFixed(1);
@@ -1410,8 +1410,8 @@ async function loadParams() {
         `${d.solar_bias_factor.toFixed(3)} (${sign}${pct}%)` +
         badge(d.solar_bias_dynamic, d.solar_bias_valid_days, d.solar_bias_min_days,
           d.solar_bias_dynamic
-            ? `Media de ${d.solar_bias_valid_days} días (ventana ${d.solar_bias_window_days}d) — real / forecast_p50`
-            : `Config: ${d.solar_bias_config} · ${d.solar_bias_valid_days}/${d.solar_bias_min_days} días válidos acumulados`);
+            ? `Días claros de los últimos ${d.solar_bias_window_days}d — Σ real / Σ forecast_p50. Los días nublados usan p10 sin corregir`
+            : `Config: ${d.solar_bias_config} · menos de ${d.solar_bias_min_days} días claros en los últimos ${d.solar_bias_window_days}d`);
     }
   } catch(e) {}
 }
@@ -1757,7 +1757,7 @@ const CONFIG_SCHEMA = [
         note: 'Parámetros principales del decisor de carga nocturna (ciclo de las 23:55).',
         fields: [
           { key: 'risk_factor',          label: 'Factor de riesgo (0–1)',          type: 'number', min: 0,   max: 1,   step: 0.05,
-            help: 'Peso del escenario pesimista: 0 = usar p50, 1 = usar p10. Se calibra solo si hay histórico.' },
+            help: 'Peso del escenario pesimista en los días claros: 0 = usar p50 × calibración solar, 1 = usar p10. Valor fijo (v2.16): la calibración solar ya corrige el sesgo de Solcast y sumarle pesimismo lo contaba dos veces. Recomendado 0.' },
           { key: 'min_soc_pct',          label: 'SOC mínimo (%)',                  type: 'number', min: 0,   max: 100, step: 1,
             help: 'Fallback: el valor real se lee del inversor por MODBUS.' },
           { key: 'max_soc_pct',          label: 'SOC máximo (%)',                  type: 'number', min: 0,   max: 100, step: 1,
@@ -1771,13 +1771,13 @@ const CONFIG_SCHEMA = [
           { key: 'battery_roundtrip_efficiency', label: 'Rendimiento ida y vuelta', type: 'number', min: 0.5, max: 1, step: 0.01,
             help: 'Red → batería → casa. Usar la batería en un tramo valle solo compensa si lo que haya que reponer luego de red (÷ rendimiento) cuesta menos que tirar de red ahora.' },
           { key: 'cloudy_clarity_threshold', label: 'Umbral de día nublado',      type: 'number', min: 0,   max: 1,   step: 0.05,
-            help: 'Si p50 del día / referencia de cielo despejado queda por debajo, la decisión usa p10 para ese día (en días nublados la realidad cae cerca de p10). 0 = desactivado.' },
+            help: 'Si p50 del día / referencia de cielo despejado queda por debajo, la decisión usa p10 sin corregir para ese día (en días nublados la realidad cae cerca de p10). También separa los días claros con los que se mide la calibración solar. 0 = desactivado.' },
           { key: 'clear_sky_window_days', label: 'Ventana cielo despejado (días)', type: 'number', min: 7,             step: 1,
             help: 'La referencia de cielo despejado es el p90 diario más alto de la previsión guardada en estos últimos días (y del horizonte).' },
           { key: 'night_consumption_kwh',label: 'Consumo nocturno fallback (kWh)', type: 'number', min: 0,             step: 0.1,
             help: 'Consumo estimado 00:00–08:00 mientras no haya días suficientes en InfluxDB.' },
           { key: 'solar_bias_factor',    label: 'Calibración solar fallback',      type: 'number', min: 0.5, max: 1.5, step: 0.01,
-            help: 'solar_real / forecast_p50. Compensa el sesgo de Solcast para esta instalación. 1.0 = sin corrección.' },
+            help: 'solar_real / forecast_p50 en días claros. Compensa el sesgo de Solcast para esta instalación; se usa mientras no haya bastantes días claros en la ventana. Medido oct–nov 2026: ≈ 0.88.' },
         ],
       },
       {
@@ -1798,10 +1798,14 @@ const CONFIG_SCHEMA = [
           { key: 'night_consumption_min_days_in_window', label: 'Cons. nocturno · días válidos mín.',         type: 'number', min: 1, step: 1 },
           { key: 'daily_consumption_window_days',        label: 'Cons. diario · ventana (días)',              type: 'number', min: 7, step: 1 },
           { key: 'daily_consumption_min_days_in_window', label: 'Cons. diario · días válidos mín.',           type: 'number', min: 1, step: 1 },
-          { key: 'risk_factor_window_days',              label: 'Risk factor · ventana (días)',               type: 'number', min: 7, step: 1 },
-          { key: 'risk_factor_min_days_in_window',       label: 'Risk factor · días válidos mín.',            type: 'number', min: 1, step: 1 },
-          { key: 'solar_bias_window_days',               label: 'Solar bias · ventana (días)',                type: 'number', min: 7, step: 1 },
-          { key: 'solar_bias_min_days_in_window',        label: 'Solar bias · días válidos mín.',             type: 'number', min: 1, step: 1 },
+          { key: 'risk_factor_window_days',              label: 'Risk factor · ventana (días)',               type: 'number', min: 7, step: 1,
+            help: 'Solo para diagnóstico (diag_need_margin): desde v2.16 la decisión no usa el risk factor dinámico.' },
+          { key: 'risk_factor_min_days_in_window',       label: 'Risk factor · días válidos mín.',            type: 'number', min: 1, step: 1,
+            help: 'Solo para diagnóstico (diag_need_margin).' },
+          { key: 'solar_bias_window_days',               label: 'Solar bias · ventana (días)',                type: 'number', min: 7, step: 1,
+            help: 'Se promedian solo los días claros de la ventana. En una racha nublada caben pocos: 30 días es más seguro que 20.' },
+          { key: 'solar_bias_min_days_in_window',        label: 'Solar bias · días claros mín.',              type: 'number', min: 1, step: 1,
+            help: 'Días claros que debe haber en la ventana para usar el valor dinámico; si no, el fallback.' },
         ],
       },
       {

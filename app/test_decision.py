@@ -304,7 +304,8 @@ except ValueError:
 # ---------------------------------------------------------------------------
 # Log
 # ---------------------------------------------------------------------------
-# Día nublado (v2.07): claridad = p50 / cielo despejado < umbral → rf = 1 (p10)
+# Día nublado (v2.07): claridad = p50 / cielo despejado < umbral → p10 sin
+# corregir (v2.16; hasta v2.15, p10 · calibración)
 # ---------------------------------------------------------------------------
 
 print("\n=== día nublado ===")
@@ -312,8 +313,8 @@ CLOUDY = dict(clear_sky_kwh=27.4, cloudy_clarity_threshold=0.5)
 # 13/11: p10 3.42 / p50 10.55 → claridad 0.38 → nublado
 NOV13 = (3.42, 10.55, 21.19)
 inp = make_inp(SUN_2355, 40, [NOV13, MEDIUM], **CLOUDY)
-check("día nublado → solar efectiva = p10 · calibración",
-      abs(_day_solar(inp, 0) - 3.42 * 0.888) < 0.01, _day_solar(inp, 0))
+check("día nublado → solar efectiva = p10 sin la calibración de los días claros",
+      abs(_day_solar(inp, 0) - 3.42) < 0.01, _day_solar(inp, 0))
 base = make_inp(SUN_2355, 40, [NOV13, MEDIUM])
 check("sin referencia → como antes (mezcla con risk_factor)",
       abs(_day_solar(base, 0) - (3.42 * 0.315 + 10.55 * 0.685) * 0.888) < 0.01, _day_solar(base, 0))
@@ -332,7 +333,7 @@ check("día claro (claridad 0.99) → mezcla con risk_factor",
 CLEAR = (20.0, 26.0, 27.0)
 far = make_inp(SUN_2355, 40, [CLEAR, CLEAR, NOV13], **CLOUDY)
 check("la regla se aplica también a un día lejano del horizonte",
-      abs(_day_solar(far, 2) - 3.42 * 0.888) < 0.01, _day_solar(far, 2))
+      abs(_day_solar(far, 2) - 3.42) < 0.01, _day_solar(far, 2))
 check("y no a los días claros de ese horizonte",
       abs(_day_solar(far, 0) - (20.0 * 0.315 + 26.0 * 0.685) * 0.888) < 0.01, _day_solar(far, 0))
 s_ = decision_summary(inp, *decide(inp))

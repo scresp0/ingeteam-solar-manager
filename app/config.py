@@ -140,7 +140,9 @@ class TariffConfig(BaseModel):
 
 
 class ChargingConfig(BaseModel):
-    risk_factor: float = Field(default=0.7, ge=0.0, le=1.0)
+    # Peso del p10 en los días claros (v2.16: fijo; el dinámico se medía contra el
+    # p50 crudo y, sumado a la calibración solar, contaba dos veces el mismo error).
+    risk_factor: float = Field(default=0.0, ge=0.0, le=1.0)
     min_soc_pct: float = Field(default=15.0, ge=0.0, le=100.0)
     max_soc_pct: float = Field(default=95.0, ge=0.0, le=100.0)
     safety_margin_kwh: float = Field(default=1.0, ge=0.0)
@@ -156,17 +158,17 @@ class ChargingConfig(BaseModel):
             "night_consumption_min_days_in_window", "night_consumption_min_days"),
     )
     night_consumption_window_days: int = Field(default=30, ge=7)
-    # Risk factor dinámico: calibrado desde desviación histórica Solcast vs real
+    # Risk factor dinámico: solo para diag_need_margin desde v2.16
     risk_factor_min_days_in_window: int = Field(
         default=14, ge=1,
         validation_alias=AliasChoices(
             "risk_factor_min_days_in_window", "risk_factor_min_days"),
     )
     risk_factor_window_days: int = Field(default=30, ge=7)
-    # Factor de calibración del forecast Solcast: solar_real / forecast_p50 medio.
-    # Compensa el sesgo sistemático del forecast para esta instalación.
-    # 1.0 = sin corrección. Se calcula dinámicamente desde InfluxDB cuando hay
-    # suficientes días; el valor de aquí es fallback.
+    # Factor de calibración del forecast Solcast: Σ solar_real / Σ forecast_p50 de
+    # los días claros (v2.16). Compensa el sesgo sistemático del forecast para esta
+    # instalación. 1.0 = sin corrección. Se calcula dinámicamente desde InfluxDB
+    # cuando hay suficientes días claros; el valor de aquí es fallback.
     solar_bias_factor: float = Field(default=1.0, ge=0.5, le=1.5)
     solar_bias_min_days_in_window: int = Field(
         default=14, ge=1,
@@ -189,7 +191,7 @@ class ChargingConfig(BaseModel):
     # en un tramo valle: lo que haya que reponer después de red cuesta ÷ esto.
     battery_roundtrip_efficiency: float = Field(default=0.9, gt=0.5, le=1.0)
     # v2.07 — día nublado: si p50 del día / referencia de cielo despejado <
-    # umbral, la decisión usa p10 (rf = 1) para ese día. La referencia es el
+    # umbral, la decisión usa p10 sin corregir para ese día (v2.16). La referencia es el
     # p90 diario más alto de los últimos clear_sky_window_days días (y del
     # horizonte). 0 = regla desactivada.
     cloudy_clarity_threshold: float = Field(default=0.5, ge=0.0, le=1.0)

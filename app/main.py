@@ -49,7 +49,7 @@ from app.storage import (
     write_cycle, write_daily_stats, write_half_hour_stats, write_half_hour_forecast,
     write_charge_current,
     get_avg_night_consumption, get_avg_post_valley_consumption, get_avg_daily_consumption,
-    get_dynamic_risk_factor, get_dynamic_solar_bias, get_house_power_profile,
+    get_dynamic_solar_bias, get_house_power_profile,
     get_clear_sky_reference,
     get_last_real_solar_date, get_production_window_end_hour, StorageError,
 )
@@ -137,6 +137,17 @@ def _load_cycle_params(cfg: AppConfig, logger: logging.Logger, day0) -> dict | N
     return params
 
 
+def _dynamic_solar_bias(cfg: AppConfig) -> float | None:
+    """Calibración solar dinámica medida solo en días claros (v2.16). Puede
+    lanzar StorageError (InfluxDB sin cliente)."""
+    ch = cfg.charging
+    return get_dynamic_solar_bias(
+        cfg.influxdb, window_days=ch.solar_bias_window_days,
+        min_days=ch.solar_bias_min_days_in_window,
+        clarity_threshold=ch.cloudy_clarity_threshold,
+        clear_sky_window_days=ch.clear_sky_window_days)
+
+
 def _calibration_params(cfg: AppConfig, logger: logging.Logger, solar_days: list) -> dict:
     """Consumos, risk factor, calibración solar y cielo despejado desde InfluxDB."""
     # 3. Consumo nocturno dinámico
@@ -213,44 +224,26 @@ def _calibration_params(cfg: AppConfig, logger: logging.Logger, solar_days: list
         )
         night_consumption_kwh = daily_consumption_kwh
 
-    # 4. Risk factor dinámico
+    # 4. Risk factor: el de config (v2.16). El dinámico se medía contra el p50
+    # crudo, igual que la calibración solar, y aplicar los dos contaba dos veces
+    # el mismo error (ARCHITECTURE §4): ya no entra en la decisión.
     risk_factor = cfg.charging.risk_factor
-    dynamic_rf = get_dynamic_risk_factor(
-        cfg.influxdb,
-        window_days=cfg.charging.risk_factor_window_days,
-        min_days=cfg.charging.risk_factor_min_days_in_window,
-    )
-    if dynamic_rf is not None:
-        logger.info(
-            f"Risk factor dinámico: {dynamic_rf} "
-            f"(media {cfg.charging.risk_factor_window_days}d · "
-            f"fallback config: {cfg.charging.risk_factor})"
-        )
-        risk_factor = dynamic_rf
-    else:
-        logger.info(
-            f"Risk factor: {risk_factor} "
-            f"(config — menos de {cfg.charging.risk_factor_min_days_in_window} días en InfluxDB)"
-        )
+    logger.info(f"Risk factor: {risk_factor} (config)")
 
-    # 4b. Factor de calibración del forecast Solcast
+    # 4b. Factor de calibración del forecast Solcast (solo días claros, v2.16)
     solar_bias = cfg.charging.solar_bias_factor
-    dynamic_bias = get_dynamic_solar_bias(
-        cfg.influxdb,
-        window_days=cfg.charging.solar_bias_window_days,
-        min_days=cfg.charging.solar_bias_min_days_in_window,
-    )
+    dynamic_bias = _dynamic_solar_bias(cfg)
     if dynamic_bias is not None:
         logger.info(
             f"Factor de calibración solar dinámico: {dynamic_bias} "
-            f"(media {cfg.charging.solar_bias_window_days}d · "
+            f"(días claros de los últimos {cfg.charging.solar_bias_window_days}d · "
             f"fallback config: {cfg.charging.solar_bias_factor})"
         )
         solar_bias = dynamic_bias
     else:
         logger.info(
             f"Factor de calibración solar: {solar_bias} "
-            f"(config — menos de {cfg.charging.solar_bias_min_days_in_window} días en InfluxDB)"
+            f"(config — menos de {cfg.charging.solar_bias_min_days_in_window} días claros en InfluxDB)"
         )
 
     # 4b. Referencia de cielo despejado para la regla del día nublado (v2.07):
@@ -997,9 +990,7 @@ def _solar_surplus_window(cfg: AppConfig, now) -> SolarWindow | None:
         return SolarWindow([], 0.0, 0.0, 0.0, "sin sol restante")
 
     try:
-        bias = get_dynamic_solar_bias(
-            cfg.influxdb, cfg.charging.solar_bias_window_days,
-            cfg.charging.solar_bias_min_days_in_window)
+        bias = _dynamic_solar_bias(cfg)
     except StorageError:
         bias = None
     bias = cfg.charging.solar_bias_factor if bias is None else bias
