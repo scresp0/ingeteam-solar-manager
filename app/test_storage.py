@@ -319,6 +319,33 @@ def test_solar_bias():
         check("días nublados pesan por su energía → 0.909",
               storage.get_dynamic_solar_bias(CFG, 30, 14), 0.909)
 
+    # Solo días claros (v2.16): 10 claros (p50 25, real 22 → 0,88) y 10 nublados
+    # (p50 5, real 1). Cielo despejado = p90 27 cada noche → claridad 0,93 / 0,19.
+    def claros_y_nublados():
+        ciclo, stats, p90 = [], [], []
+        for i in range(20):
+            d = date(2026, 11, 1) + timedelta(days=i)
+            p50, real = (25.0, 22.0) if i % 2 else (5.0, 1.0)
+            t = datetime(d.year, d.month, d.day, 22, 55, tzinfo=timezone.utc)
+            ciclo.append((t, p50 / 2, p50))
+            p90.append(_Rec(time=t, value=27.0))
+            nxt = d + timedelta(days=1)
+            stats.append((datetime(nxt.year, nxt.month, nxt.day, tzinfo=timezone.utc), real))
+        pares = _pairs_query(ciclo, stats)
+        return lambda cfg, flux: tabla(p90) if "forecast_p90_kwh" in flux else pares(cfg, flux)
+    with con_query(claros_y_nublados()):
+        check("umbral 0 → todos los días: 230 / 300 = 0.767",
+              storage.get_dynamic_solar_bias(CFG, 30, 10), 0.767)
+        check("umbral 0.5 → solo los claros: 0.88",
+              storage.get_dynamic_solar_bias(CFG, 30, 10, clarity_threshold=0.5), 0.88)
+        check("el mínimo cuenta solo días claros (10 < 11) → None",
+              storage.get_dynamic_solar_bias(CFG, 30, 11, clarity_threshold=0.5), None)
+    # Sin p90 previo no hay referencia: el día no se clasifica y no cuenta.
+    with con_query(lambda cfg, flux: tabla([]) if "forecast_p90_kwh" in flux
+                   else claros_y_nublados()(cfg, flux)):
+        check("sin referencia de cielo despejado → ningún día claro → None",
+              storage.get_dynamic_solar_bias(CFG, 30, 1, clarity_threshold=0.5), None)
+
 
 # ── Perfil de consumo por franja ───────────────────────────────────────────
 def test_house_profile():

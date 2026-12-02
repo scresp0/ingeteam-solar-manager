@@ -234,13 +234,15 @@ Tres parámetros se calculan automáticamente a partir del histórico almacenado
 - Mínimo de días válidos para activarse (`night_consumption_min_days`, default 14)
 - Filtro: solo registros > 0.5 kWh (descarta días con datos erróneos)
 
-### Risk factor dinámico (`storage.get_dynamic_risk_factor`)
+### Risk factor dinámico (`storage.get_dynamic_risk_factor`) — fuera de la decisión desde v2.16
+- **Desde v2.16 la decisión usa `charging.risk_factor` de config (0 en producción)**; el dinámico solo lo usa `diag_need_margin`, y la web muestra el de config. Motivo: se medía contra el p50 crudo, igual que el factor de calibración, y aplicar los dos contaba dos veces el mismo error (30-nov: efectiva 10,8 kWh, real 21,4). Backtest en ARCHITECTURE §3.1.
 - Fórmula por día: `rf_óptimo = (solar_real - p50) / (p10 - p50)`, clamp [0,1]
 - JOIN en Python (`_forecast_real_pairs`, v2.15): **solo el ciclo nocturno**, una fila por día — filas escritas entre las 23:45 y las 07:45 locales, día = `hora local + 15 min`, la primera de la noche. Los ciclos manuales de día se ignoran: el 2026-11-21 a las 19:50 uno guardó la previsión del resto del sábado (p50 0,77), el cruce antiguo (`UTC.date() + 1` para cualquier fila) la emparejó con el domingo (23,2 kWh) y el factor de calibración saltó a 1,88 (recortado a 1,5) del 23 al 26-nov.
 - Mismos parámetros de ventana/mínimo que el consumo nocturno (`risk_factor_*_days`)
 
 ### Factor de calibración del forecast (`storage.get_dynamic_solar_bias`)
 - Fórmula: `factor = Σ solar_real / Σ forecast_p50` sobre la ventana (v2.15; antes media de los cocientes diarios, en la que una racha nublada bajaba el factor de los días de sol y un cociente absurdo lo disparaba). Backtest y motivo en ARCHITECTURE §4.
+- **Solo días claros (v2.16)**: cuentan los días con claridad ≥ `cloudy_clarity_threshold`, con la referencia de cielo despejado que tenía cada noche (`_clear_sky_by_day`), y `solar_bias_min_days_in_window` cuenta solo esos. Se calcula siempre por `main._dynamic_solar_bias(cfg)` (decisión, controlador de corriente y web). Medido: ≈ 0,88. En una racha nublada caben pocos días claros: ventana 30 d mejor que 20.
 - Compensa el sesgo sistemático del forecast Solcast para una instalación concreta
   (orientación, sombras, suciedad, AC vs DC, paneles infraestimados en Solcast).
 - Se aplica como multiplicador a `solar_effective` dentro de `_solar_effective(forecast, rf, bias)`.
@@ -267,7 +269,7 @@ coste = red_en_tramo + (red_en_horas_caras_futuras − energía_final) / battery
 - **El coste se simula franja a franja (30 min) en todo el horizonte** (`charging.horizon_days`, 4): tramos valle futuros bloqueados, horas caras con batería, sol que no cabe se pierde. En la práctica: usar la batería en el valle compensa si el sol la repone; si habría que reponerla de red, mejor tirar de red ahora (pérdidas y ciclos).
 - **La carga solo mira el día siguiente**: cada noche laborable hay ventana de carga a precio valle. Un primer diseño con «reserva» para todas las horas caras del horizonte salía al 100 % en invierno y cargaba cada noche — descartado.
 - **Pesimismo creciente** (punto 4 del usuario): `rf_k = min(1, risk_factor + k · risk_factor_step_per_day)` (0.15) para el día k.
-- **Día nublado → p10** (v2.07): si `p50_k / cielo_despejado < cloudy_clarity_threshold` (0.5), `rf_k = 1`. Cielo despejado = p90 diario más alto de `ciclo_carga` en `clear_sky_window_days` (20) y del horizonte (`storage.get_clear_sky_reference`). Los dinámicos (rf, bias) son medias dominadas por días de sol y sobreestimaban 9 de 13 días nublados; con la regla, 1. Todo el año. Análisis en ARCHITECTURE §3.1.
+- **Día nublado → p10** (v2.07): si `p50_k / cielo_despejado < cloudy_clarity_threshold` (0.5), `rf_k = 1` y **sin factor de calibración** (`decision.day_bias`, v2.16): la realidad queda en ≈ p10 crudo. Cielo despejado = p90 diario más alto de `ciclo_carga` en `clear_sky_window_days` (20) y del horizonte (`storage.get_clear_sky_reference`). Los dinámicos (rf, bias) son medias dominadas por días de sol y sobreestimaban 9 de 13 días nublados; con la regla, 1. Todo el año. Análisis en ARCHITECTURE §3.1.
 - **Día valle → nunca carga** (la noche siguiente también tiene ventana).
 - **SOC objetivo escrito = entero más cercano, .5 hacia arriba** (`decision.soc_setpoint`, v2.13): 91,2 → 91, 91,5 → 92. El inversor no admite decimales; `round()` de Python llevaba los .5 al par (92,5 → 92).
 - **Todo o nada**: el inversor no deja «usar hasta X % y guardar el resto» — **con 6.3.1 activa la batería no descarga nada**, aunque esté por encima del SOC objetivo (probado el 2026-11-08: SOC 98 %, objetivo 96 % → 0 W y la casa a red al empezar la franja). Por eso, cargando, `discharge_blocked` va a `False`: la ventana de 6.3.1 ya la retiene 00:01–07:59.

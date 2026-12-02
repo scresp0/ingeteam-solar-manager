@@ -318,13 +318,9 @@ def _section_defaults(section: str) -> dict:
 def _current_solar_bias(cfg: AppConfig) -> float:
     """Factor de calibración solar a aplicar en los totales mostrados:
     dinámico desde InfluxDB si hay suficientes días, fallback al config."""
-    from app.storage import get_dynamic_solar_bias
+    from app.main import _dynamic_solar_bias
     try:
-        bias = get_dynamic_solar_bias(
-            cfg.influxdb,
-            window_days=cfg.charging.solar_bias_window_days,
-            min_days=cfg.charging.solar_bias_min_days_in_window,
-        )
+        bias = _dynamic_solar_bias(cfg)
     except Exception:
         bias = None
     return bias if bias is not None else cfg.charging.solar_bias_factor
@@ -334,28 +330,22 @@ def _algorithm_solar(cfg: AppConfig, target: date, hours: list, p10_kw: list,
                      p50_kw: list, p90_total: float) -> dict:
     """Solar efectiva por hora tal como la usa decision.decide para `target`:
     (p10·rf + p50·(1−rf))·bias, con rf del día k contado desde el día del tramo
-    (pesimismo creciente) y p10 puro si el día es nublado (v2.07).
+    (pesimismo creciente) y p10 sin corregir si el día es nublado (v2.07, v2.16).
 
     k = días desde operating_day, con suelo 0: hoy, tras las 08:00 de un
     laborable, el tramo ya es el de mañana, pero la barra de hoy es la que
     usó el ciclo de anoche (k = 0)."""
     from datetime import timedelta
     from zoneinfo import ZoneInfo
-    from app.decision import day_rf, effective_kwh, operating_day
-    from app.storage import get_clear_sky_reference, get_dynamic_risk_factor
+    from app.decision import day_bias, day_rf, effective_kwh, operating_day
+    from app.storage import get_clear_sky_reference
 
     ch = cfg.charging
     now = datetime.now(ZoneInfo(cfg.system.timezone)).replace(tzinfo=None)
     day0 = operating_day(now, cfg.tariff.weekend_days, cfg.tariff.holidays)
     k = max(0, (target - day0).days)
 
-    try:
-        rf_base = get_dynamic_risk_factor(cfg.influxdb, window_days=ch.risk_factor_window_days,
-                                          min_days=ch.risk_factor_min_days_in_window)
-    except Exception:
-        rf_base = None
-    if rf_base is None:
-        rf_base = ch.risk_factor
+    rf_base = ch.risk_factor   # v2.16: el dinámico ya no entra en la decisión
     bias = _current_solar_bias(cfg)
 
     # Referencia de cielo despejado como en main._collect_decision_inputs:
@@ -380,6 +370,7 @@ def _algorithm_solar(cfg: AppConfig, target: date, hours: list, p10_kw: list,
             clarity = p50_total / clear_sky
 
     rf = day_rf(rf_base, ch.risk_factor_step_per_day, k, clarity, ch.cloudy_clarity_threshold)
+    bias = day_bias(bias, clarity, ch.cloudy_clarity_threshold)
     alg = [round(effective_kwh(p10 or 0.0, p50 or 0.0, rf, bias), 3)
            for p10, p50 in zip(p10_kw, p50_kw)]
     return {
@@ -722,47 +713,28 @@ def create_app(cfg: AppConfig) -> FastAPI:
         import asyncio
 
         def _compute():
-            from app.storage import (
-                get_avg_night_consumption, get_dynamic_risk_factor, get_dynamic_solar_bias,
-            )
+            from app.main import _dynamic_solar_bias
+            from app.storage import get_avg_night_consumption
             night = get_avg_night_consumption(
                 cfg.influxdb,
                 window_days=cfg.charging.night_consumption_window_days,
                 min_days=cfg.charging.night_consumption_min_days_in_window,
             )
-            rf = get_dynamic_risk_factor(
-                cfg.influxdb,
-                window_days=cfg.charging.risk_factor_window_days,
-                min_days=cfg.charging.risk_factor_min_days_in_window,
-            )
-            bias = get_dynamic_solar_bias(
-                cfg.influxdb,
-                window_days=cfg.charging.solar_bias_window_days,
-                min_days=cfg.charging.solar_bias_min_days_in_window,
-            )
+            # v2.16: el risk factor dinámico ya no entra en la decisión (se
+            # muestra el de config) y la calibración solar solo cuenta días claros.
+            try:
+                bias = _dynamic_solar_bias(cfg)
+            except Exception:
+                bias = None
 
             night_count = 0
-            rf_count = 0
-            bias_count = 0
             if cfg.influxdb.enabled:
                 try:
                     from influxdb_client import InfluxDBClient
                     wd_n = cfg.charging.night_consumption_window_days
-                    wd_r = cfg.charging.risk_factor_window_days + 2
-                    wd_b = cfg.charging.solar_bias_window_days + 2
                     q_n = f'''from(bucket:"{cfg.influxdb.bucket}")
   |> range(start: -{wd_n}d)
   |> filter(fn:(r) => r._measurement=="stats_diarias" and r._field=="night_consumption_kwh")
-  |> filter(fn:(r) => r._value > 0.5)
-  |> count()'''
-                    q_r = f'''from(bucket:"{cfg.influxdb.bucket}")
-  |> range(start: -{wd_r}d)
-  |> filter(fn:(r) => r._measurement=="stats_diarias" and r._field=="solar_kwh")
-  |> filter(fn:(r) => r._value > 0.5)
-  |> count()'''
-                    q_b = f'''from(bucket:"{cfg.influxdb.bucket}")
-  |> range(start: -{wd_b}d)
-  |> filter(fn:(r) => r._measurement=="stats_diarias" and r._field=="solar_kwh")
   |> filter(fn:(r) => r._value > 0.5)
   |> count()'''
                     with InfluxDBClient(url=cfg.influxdb.url, token=cfg.influxdb.token,
@@ -771,19 +743,13 @@ def create_app(cfg: AppConfig) -> FastAPI:
                         for t in api.query(q_n, org=cfg.influxdb.org):
                             for rec in t.records:
                                 night_count = int(rec.get_value())
-                        for t in api.query(q_r, org=cfg.influxdb.org):
-                            for rec in t.records:
-                                rf_count = int(rec.get_value())
-                        for t in api.query(q_b, org=cfg.influxdb.org):
-                            for rec in t.records:
-                                bias_count = int(rec.get_value())
                 except Exception:
                     pass
 
-            return night, rf, bias, night_count, rf_count, bias_count
+            return night, bias, night_count
 
         try:
-            night, rf, bias, night_count, rf_count, bias_count = await asyncio.to_thread(_compute)
+            night, bias, night_count = await asyncio.to_thread(_compute)
         except Exception as e:
             return JSONResponse(status_code=500, content={"ok": False, "error": str(e)})
 
@@ -795,18 +761,18 @@ def create_app(cfg: AppConfig) -> FastAPI:
             "night_min_days": cfg.charging.night_consumption_min_days_in_window,
             "night_window_days": cfg.charging.night_consumption_window_days,
             "night_valid_days": night_count,
-            "risk_factor": rf if rf is not None else cfg.charging.risk_factor,
-            "risk_dynamic": rf is not None,
+            "risk_factor": cfg.charging.risk_factor,
+            "risk_dynamic": False,
             "risk_config": cfg.charging.risk_factor,
             "risk_min_days": cfg.charging.risk_factor_min_days_in_window,
             "risk_window_days": cfg.charging.risk_factor_window_days,
-            "risk_valid_days": rf_count,
+            "risk_valid_days": 0,
             "solar_bias_factor": bias if bias is not None else cfg.charging.solar_bias_factor,
             "solar_bias_dynamic": bias is not None,
             "solar_bias_config": cfg.charging.solar_bias_factor,
             "solar_bias_min_days": cfg.charging.solar_bias_min_days_in_window,
             "solar_bias_window_days": cfg.charging.solar_bias_window_days,
-            "solar_bias_valid_days": bias_count,
+            "solar_bias_valid_days": 0,
         }
 
     @app.get("/api/today_solar")

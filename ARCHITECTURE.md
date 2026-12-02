@@ -167,9 +167,12 @@ si es valle.
 (`len(solar_days)`, normalmente `charging.horizon_days` = 4). En cada franja:
 - solar efectiva = `(p10·rf_k + p50·(1−rf_k)) · solar_bias_factor`, con
   `rf_k = min(1, risk_factor + k · risk_factor_step_per_day)` para el día k (0 = el del
-  tramo): la previsión se hace más pesimista con la distancia;
+  tramo): la previsión se hace más pesimista con la distancia. Desde v2.16 `risk_factor`
+  es el de config (0 en producción) y `solar_bias_factor` se mide solo con días claros
+  (§4): en el día del tramo, si es claro, la efectiva es `p50 · factor`;
 - **día nublado (v2.07):** si la claridad prevista del día k, `p50_k / cielo_despejado`,
-  queda por debajo de `cloudy_clarity_threshold` (0,5), `rf_k = 1` → `p10 · solar_bias_factor`.
+  queda por debajo de `cloudy_clarity_threshold` (0,5), la efectiva es **`p10` sin
+  corregir** (`decision.day_bias`, v2.16; hasta v2.15, `p10 · solar_bias_factor`).
   `cielo_despejado` = p90 diario más alto de `ciclo_carga.forecast_p90_kwh` en los últimos
   `clear_sky_window_days` (20) días y de los días del horizonte
   (`storage.get_clear_sky_reference`, `main._collect_decision_inputs`);
@@ -181,8 +184,36 @@ la producción **esperada** (lo más probable). La decisión usa la solar efecti
 a propósito: es la cifra **prudente** con que planifica, porque se decide a las 23:55 y
 pasadas las 08:00 ya no hay carga barata que corrija un día peor que el medio. Ejemplo
 del 2026-11-12: p50 14,89 / p10 4,81, rf 0,35, factor 0,872 → esperada 12,98 kWh,
-efectiva 9,89 kWh. El factor de calibración corrige el sesgo medio; el `risk_factor`, la
-dispersión hacia el p10.
+efectiva 9,89 kWh. Desde v2.16, con `risk_factor` 0, en un día claro ambas coinciden
+(`p50 · factor`); en uno nublado la efectiva es p10 y la web sigue mostrando p50 · factor,
+que esos días sobreestima. La prudencia queda en `safety_margin_kwh` y en el pesimismo
+por día de distancia.
+
+**Por qué v2.16 quita el risk factor dinámico y separa días claros y nublados.**
+En noviembre de 2026 la decisión contaba con la mitad del sol de los días claros
+(30-nov: efectiva 10,8 kWh, real 21,4; 1-dic: 10,7 frente a 19,1). Dos causas:
+(1) el risk factor dinámico y el factor de calibración se medían los dos contra el p50
+**crudo** y corrigen el mismo error (que la realidad queda por debajo del p50);
+aplicados juntos lo contaban dos veces: `(7,0·0,49 + 22,2·0,51)·0,76 = 10,7` cuando
+`22,2·0,88 = 19,5`. (2) Son medias de días claros y nublados, que se comportan distinto:
+en los claros real ≈ 0,88·p50 y muy estable (0,85–0,88 también a 2–4 días vista); en los
+nublados real ≈ p10 crudo (Σ real / Σ p10 = 1,17). La racha nublada del 9 al 21-nov hundió
+ambos (factor 0,91 → 0,74, rf 0,35 → 0,54) y ese pesimismo se aplicó luego a los días de
+sol. Backtest 20-oct–1-dic (43 días, previsión de las 23:55, cada modelo calibrado solo
+con días anteriores):
+
+| Modelo | Error medio | Sesgo | Días > 2 kWh por encima |
+|---|---|---|---|
+| v2.15 (rf · factor, nublado → p10 · factor) | 2,81 | −2,51 | 1 |
+| solo factor (rf = 0), nublado → p10 · factor | 1,81 | −0,57 | 5 |
+| **v2.16: claro → p50 · factor de días claros; nublado → p10** | **1,53** | **+0,24** | 6 |
+
+Desde el 14-nov: 4,01 → 1,66 kWh de error medio (sesgo −3,65 → −0,20). El precio es
+pasarse más días (6 frente a 1, casi todos días límite de claridad 0,5–0,7, máx. 4,4 kWh
+el 25-nov): lo cubre `safety_margin_kwh` (2,0 en producción). Esto revierte lo descartado
+en v2.07 y v2.15 («calibrar solo con días no nublados se pasaba más»): entonces se probaba
+sin quitar el risk factor, y era el doble recuento lo que dominaba el error. El pesimismo
+por día de distancia (`risk_factor_step_per_day`) no se ha tocado: pendiente de medir.
 
 **Por qué la regla del día nublado (v2.07).** Medido el 2026-11-14 sobre 74 días
 (1-sep–13-nov, previsión de las 23:55 frente a `real_kwh`): en días soleados (claridad
@@ -544,8 +575,8 @@ usa el fallback (registrándolo en el log).
 |---|---|---|---|---|
 | Consumo nocturno | `get_avg_night_consumption` | `stats_diarias.night_consumption_kwh` | media | `> 0.5` |
 | Consumo diario | `get_avg_daily_consumption` | `stats_diarias.consumption_kwh` | media | `> 0.5` |
-| Risk factor | `get_dynamic_risk_factor` | JOIN `ciclo_carga` × `stats_diarias` | por día `rf = (real − p50)/(p10 − p50)`, clamp `[0,1]`; media | descarta días con `p10 ≥ p50` |
-| Bias solar | `get_dynamic_solar_bias` | mismo JOIN | `f = Σ real / Σ p50` (v2.15; antes media de `real / p50` por día), clamp `[0.5, 1.5]` | descarta `p50 ≤ 0.5` |
+| Risk factor (**solo diagnóstico desde v2.16**: la decisión usa `charging.risk_factor`) | `get_dynamic_risk_factor` | JOIN `ciclo_carga` × `stats_diarias` | por día `rf = (real − p50)/(p10 − p50)`, clamp `[0,1]`; media | descarta días con `p10 ≥ p50` |
+| Bias solar | `get_dynamic_solar_bias` (vía `main._dynamic_solar_bias`) | mismo JOIN | `f = Σ real / Σ p50` de los **días claros** (v2.16), clamp `[0.5, 1.5]` | descarta `p50 ≤ 0.5` y los días con claridad `< cloudy_clarity_threshold`; el mínimo cuenta solo días claros |
 
 **El JOIN** (`_forecast_real_pairs`, v2.15): solo cuenta el **ciclo nocturno**, una
 fila por día. `_forecast_date` acepta las filas de `ciclo_carga` escritas entre las
@@ -577,12 +608,22 @@ kWh. Calibrar solo con días no nublados acertaba algo más (2,46) pero se pasab
 días: descartado por prudencia (como en v2.07). El `risk_factor` sigue siendo media
 por día: no es un cociente y no tiene el problema de escala.
 
+**Solo días claros (v2.16).** Se adopta lo descartado arriba, junto con quitar el risk
+factor dinámico de la decisión (ver §3.1, «Por qué v2.16…»). Para clasificar un día del
+histórico, `_clear_sky_by_day` reconstruye la referencia de cielo despejado que tenía
+esa noche: el p90 más alto de `ciclo_carga` en los `clear_sky_window_days` días
+anteriores; un día sin p90 previo no se clasifica y no cuenta. Como en una racha nublada
+caben pocos días claros, la ventana conviene larga: con 20 días y mínimo 10, en el
+backtest 11 de 43 días se habrían quedado sin bastantes días claros (al fallback);
+con 30/10, ninguno. Medido el 2-dic-2026: 0,876 (20 d) / 0,891 (30 d), frente a 0,767 /
+0,821 con todos los días.
+
 **Dónde se aplica cada uno:**
 
 - Consumo nocturno y 08–24 h → `DecisionInput` (`decide`). El diario solo entra
   como fallback del de 08–24 h (ver abajo).
-- Risk factor → ponderación p10/p50 en `_solar_effective`.
-- Bias solar → multiplicador dentro de `_solar_effective`, **y también** en el
+- Risk factor → ninguno desde v2.16 (lo usa `diag_need_margin`).
+- Bias solar → multiplicador dentro de `_solar_effective` (solo días claros), **y también** en el
   controlador de corriente (`_solar_surplus_window`) y en los totales que muestra la
   web (`_current_solar_bias`).
 
@@ -1017,24 +1058,24 @@ difiere).
 
 | Clave | Tipo / rango | Defecto | Significado |
 |---|---|---|---|
-| `risk_factor` | float `[0,1]` | 0.7 | Peso de p10 frente a p50 en `solar_effective`. 1 = totalmente pesimista. Fallback del dinámico. Override: `RISK_FACTOR`. |
+| `risk_factor` | float `[0,1]` | 0.0 | Peso de p10 frente a p50 en `solar_effective` de los días claros. 1 = totalmente pesimista. Valor fijo desde v2.16 (antes fallback del dinámico; default 0.7). Override: `RISK_FACTOR`. |
 | `min_soc_pct` | float `[0,100]` | 15.0 | SOC mínimo. **Solo fallback**: si el inversor devuelve un valor > 0 en el holding 40126, gana el del inversor. Override: `MIN_SOC_PCT`. |
 | `max_soc_pct` | float `[0,100]`, **> `min_soc_pct`** | 95.0 | Tope de carga. Override: `MAX_SOC_PCT`. |
 | `safety_margin_kwh` | float `≥ 0` | 1.0 | Colchón sobre el mínimo que la reserva de las 08:00 conserva durante todas las horas caras del día siguiente; también en la mañana de un día con excedente (v2.05). Se suma una vez al objetivo de carga. Override: `SAFETY_MARGIN_KWH`. |
 | `night_consumption_kwh` | float `≥ 0` | 3.5 | Consumo 00:00–07:59. Fallback del dinámico. Override: `NIGHT_CONSUMPTION_KWH`. |
 | `night_consumption_window_days` | int `≥ 7` | 30 | Ventana promediada. |
 | `night_consumption_min_days_in_window` | int `≥ 1` | 14 | Días con dato exigidos dentro de la ventana. Alias aceptado: `night_consumption_min_days`. |
-| `risk_factor_window_days` | int `≥ 7` | 30 | Ventana del risk factor dinámico. |
+| `risk_factor_window_days` | int `≥ 7` | 30 | Ventana del risk factor dinámico (solo `diag_need_margin` desde v2.16). |
 | `risk_factor_min_days_in_window` | int `≥ 1` | 14 | Mínimo de pares forecast/real. Alias: `risk_factor_min_days`. |
-| `solar_bias_factor` | float `[0.5, 1.5]` | 1.0 | Multiplicador de calibración del forecast. Fallback del dinámico. Override: `SOLAR_BIAS_FACTOR`. |
+| `solar_bias_factor` | float `[0.5, 1.5]` | 1.0 | Multiplicador de calibración del forecast en días claros. Fallback del dinámico (medido aquí ≈ 0,88). Override: `SOLAR_BIAS_FACTOR`. |
 | `solar_bias_window_days` | int `≥ 7` | 30 | Ventana del bias. **También** es la ventana que usa `_productive_window_end` (nivel 2 de la cascada). |
-| `solar_bias_min_days_in_window` | int `≥ 1` | 14 | Mínimo de pares. Alias: `solar_bias_min_days`. |
+| `solar_bias_min_days_in_window` | int `≥ 1` | 14 | Mínimo de días **claros** (v2.16). Alias: `solar_bias_min_days`. |
 | `daily_consumption_window_days` | int `≥ 7` | 30 | Ventana del consumo diario dinámico. |
 | `daily_consumption_min_days_in_window` | int `≥ 1` | 14 | Mínimo de días. Sin alias antiguo. |
 | `horizon_days` | int `[1,7]` | 4 | v2.00 — días que mira `decide`, el del tramo incluido. |
 | `risk_factor_step_per_day` | float `[0,1]` | 0.15 | v2.00 — se suma al risk factor por cada día de distancia (tope 1 = p10 puro). |
 | `battery_roundtrip_efficiency` | float `(0.5,1]` | 0.9 | v2.00 — rendimiento red → batería → casa. Lo que haya que reponer de red cuesta ÷ esto; inclina hacia bloquear cuando el sol no repondrá lo usado. Pendiente de medir con `battery_charge_kwh`/`battery_discharge_kwh` de `solar_media_hora`. |
-| `cloudy_clarity_threshold` | float `[0,1]` | 0.5 | v2.07 — si `p50` del día / referencia de cielo despejado queda por debajo, la decisión usa p10 (rf = 1) para ese día. 0 = desactivado. |
+| `cloudy_clarity_threshold` | float `[0,1]` | 0.5 | v2.07 — si `p50` del día / referencia de cielo despejado queda por debajo, la decisión usa p10 sin corregir para ese día (v2.16). También separa los días claros con que se mide el factor de calibración. 0 = desactivado. |
 | `clear_sky_window_days` | int `≥ 7` | 20 | v2.07 — la referencia de cielo despejado es el p90 diario más alto de `ciclo_carga` en estos días (y del horizonte). |
 
 **Validador cruzado `windows_must_cover_min_days`:** para los cuatro pares,
