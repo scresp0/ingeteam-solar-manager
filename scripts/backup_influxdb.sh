@@ -58,10 +58,15 @@ HEALTH_MAX_AGE_H=26                     # healthcheck: margen sobre las 24 h
 
 # El share de la NAS tiene WriteOnce (Synology): cada fichero queda inmutable
 # desde 2 h después de su última escritura y durante 30 días → no se puede borrar
-# hasta ~30 d 2 h después de crearlo. Si la rotación intenta borrar una copia aún
-# bloqueada, `rm` falla y el backup acaba en ERROR cada noche. Regla al cambiar el
-# bloqueo en el DSM: RETENTION_DAILY ≥ días_bloqueo + 1 y 7·RETENTION_WEEKLY >
+# hasta ~30 d 2 h después de crearlo. La rotación no intenta borrar una copia más
+# reciente que LOCK_S (por la fecha de su nombre): la conserva y la borra en una
+# rotación posterior. Hasta v2.16 lo garantizaba solo la regla de abajo, que da por
+# hecho un backup por día; el 2026-12-03 había 32 diarios en 29 noches (pruebas y
+# `make backup`), la rotación tocó uno bloqueado y el backup falló cada 30 min,
+# dejando en cada intento otra copia imborrable. Regla al cambiar el bloqueo en el
+# DSM: actualizar LOCK_S, RETENTION_DAILY ≥ días_bloqueo + 1 y 7·RETENTION_WEEKLY >
 # días_bloqueo (mensual y anual nunca chocan).
+LOCK_S=$(( 30 * 86400 + 3 * 3600 ))   # 30 d de bloqueo + 2 h de margen + 1 h de holgura
 RETENTION_DAILY=31    # ≥ 30 + 1
 RETENTION_WEEKLY=5    # 5·7 = 35 > 30
 RETENTION_MONTHLY=11
@@ -186,6 +191,7 @@ clean_partials() {
 # `AAAA-MM-DD-hhmm.tar.gz` (desde v2.03) y directorios `AAAAMMDD_hhmmss` (hasta
 # v2.02). Se ordena por la fecha que codifica el nombre, no por el nombre: en orden
 # alfabético `2026-…` va antes que `20261…` y la rotación borraría los nuevos.
+# Cada línea: `AAAAMMDDhhmmss <ruta>`.
 list_backups() {
     local p k
     nas "${T_NAS_OP}" find "$1" -mindepth 1 -maxdepth 1 \
@@ -193,7 +199,7 @@ list_backups() {
     | while read -r p; do
         k="$(basename "${p}" | tr -cd '0-9')000000"
         echo "${k:0:14} ${p}"
-    done | sort | cut -d' ' -f2-
+    done | sort
 }
 
 # Copia como `<categoría>/.tmp-<nombre>` y renombra a `<categoría>/<nombre>` solo
@@ -210,15 +216,28 @@ copy_and_rotate() {
     nas "${T_COPY}" cp "${archive}" "${tmp_file}"
     nas "${T_NAS_OP}" mv "${tmp_file}" "${dest_file}"
 
-    local backups count
+    # Rotación. Con la copia ya en la NAS, un fallo al borrar una antigua es un
+    # AVISO y no invalida el backup: si no, se reintentaría cada 30 min y cada
+    # intento dejaría otra copia que el WriteOnce no deja borrar (2026-12-03).
+    local backups count key old cutoff locked=0
     backups="$(list_backups "${cat_dir}")"
     count="$(grep -c . <<<"${backups}" || true)"
+    cutoff="$(date -d "@$(( $(date +%s) - LOCK_S ))" +%Y%m%d%H%M%S)"
     if (( count > retention )); then
         log "Rotando '${category}': ${count} backups presentes, reteniendo ${retention}, eliminando $((count - retention))"
-        while read -r old_dir; do
-            log "Eliminando backup antiguo: ${old_dir#"${NAS_MOUNT}/"}"
-            nas "${T_NAS_OP}" rm -rf "${old_dir}"
+        while read -r key old; do
+            if (( key >= cutoff )); then
+                locked=$((locked + 1))
+                continue
+            fi
+            log "Eliminando backup antiguo: ${old#"${NAS_MOUNT}/"}"
+            if ! nas "${T_NAS_OP}" rm -rf "${old}"; then
+                log "AVISO: no se pudo eliminar ${old#"${NAS_MOUNT}/"}; se reintentará en la próxima rotación"
+            fi
         done < <(head -n "$((count - retention))" <<<"${backups}")
+        if (( locked > 0 )); then
+            log "AVISO: se conservan ${locked} backups de '${category}' hasta que venza su bloqueo WriteOnce"
+        fi
     fi
 }
 

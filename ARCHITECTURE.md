@@ -1869,10 +1869,23 @@ funciones. El montaje de la carpeta resuelve el nombre en cada acceso.
   (squash a admin). Cambiar de NAS = cambiar las variables del compose.
 - NFSv4.1 no está disponible en el DSM (el montaje se queda en `EXCHANGE_ID`); se usa 4.0.
 - El share tiene **WriteOnce**: cada fichero queda inmutable desde **2 h** después de su
-  última escritura y durante **30 días**. La rotación no puede borrar una copia bloqueada
-  (`rm` fallaría y el backup acabaría en `ERROR` cada noche), así que las retenciones
-  cumplen `RETENTION_DAILY ≥ días_bloqueo + 1` y `7·RETENTION_WEEKLY > días_bloqueo`.
-  **Si se cambia el bloqueo en el DSM, revisar las retenciones del script.**
+  última escritura y durante **30 días**. La rotación no puede borrar una copia bloqueada,
+  así que las retenciones cumplen `RETENTION_DAILY ≥ días_bloqueo + 1` y
+  `7·RETENTION_WEEKLY > días_bloqueo`, y además (v2.17) la rotación **se salta** las copias
+  más recientes que `LOCK_S` (30 d + 3 h, por la fecha del nombre): las conserva con un
+  AVISO y las borra en una rotación posterior. **Si se cambia el bloqueo en el DSM,
+  revisar `LOCK_S` y las retenciones del script.**
+- **Un fallo de rotación no invalida el backup (v2.17)**: la copia ya está en la NAS; un
+  `rm` que falla o no responde deja un AVISO en el log y el backup cuenta como correcto.
+
+**Incidente del 2026-12-03 (v2.17).** La regla de retención da por hecho un backup por
+día, pero en `daily/` había 32 copias en 29 noches (pruebas del 5-nov, `make backup`
+manuales). La rotación intentó borrar `20261105_214103`, aún bloqueado (`Operation not
+permitted`; el `rm -rf` no acabaría y a los 120 s saltó el `timeout`, código 124), y el backup
+entero se dio por fallido. Como cada reintento (cada 30 min) copiaba **antes** de rotar,
+dejó otra copia imborrable: 69 en día y medio, y el fallo se alimentaba solo. Desde v2.17
+la rotación no toca lo que está bloqueado y sus fallos no tumban el backup. Las copias de
+reintento salen por rotación cuando vence su bloqueo (~3–5 de enero de 2027).
 
 **Rotación GFS**
 
@@ -1929,8 +1942,9 @@ inaccesible (`NAS_HOST=10.255.255.1`) → ERROR «Sin respuesta en 60 s: mount �
 - En producción: primer backup real al levantar el servicio (`daily/20261105_214103`) y
   contenedor *healthy*.
 
-**Pendiente**: la rotación no se ha visto aún sobre la NAS real con más copias que el
-límite (la primera diaria se borrará a los 31 días).
+**Pendiente**: la rotación se ha visto sobre la NAS real con más copias que el límite
+(2026-12-05: 102 diarios, todos aún bloqueados → conservados), pero todavía no borrando
+una copia ya vencida.
 
 **Por qué se descartaron otras opciones**
 
